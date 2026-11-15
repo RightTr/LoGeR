@@ -49,6 +49,46 @@ For evaluation instructions, please refer to:
 
 - [`eval/eval.md`](eval/eval.md)
 
+## MovingDrone SGGA/R2LA Training
+
+The current Satellite-Guided Global Attention workflow uses two sequential stages. LoGeR* stays frozen in both stages.
+
+1. Train SGGA only:
+
+   ```bash
+   python -m train.train_sgga --config configs/sgga_stage1_3000.yaml
+   ```
+
+   The best adapter is saved to `runs/sgga_stage1_split7_3_3000/best.pt`.
+
+2. Load that SGGA checkpoint, freeze SGGA, and train R2LA:
+
+   ```bash
+   python -m train.train_sgga --config configs/r2la_stage2_3000.yaml
+   ```
+
+   The best adapter is saved to `runs/r2la_stage2_split7_3_3000/best.pt`.
+
+Both configs use `configs/MovingDrone_Tiles/split.json`, batch size 1, six-frame windows, overlap 2, stride 10, and 3,000 steps per stage. Validation runs every 100 steps on 24 windows; it is a quick loss check, not a full sequence trajectory evaluation. Run the best checkpoint on all validation sequences with:
+
+```bash
+python -m train.eval_sgga \
+  --config configs/r2la_stage2_3000.yaml \
+  --checkpoint runs/r2la_stage2_split7_3_3000/best.pt \
+  --frames 64
+```
+
+This writes per-sequence trajectory plots and metrics under `runs/r2la_stage2_split7_3_3000/eval_64/`. Pass `--frames 256` for 256-frame evaluation. These run directories already contain checkpoints; before retraining, set each config's `output` to a new directory because the trainer refuses to overwrite existing runs.
+
+`configs/sgga_no_r2la.yaml` and `configs/sgga_r2la_3000.yaml` are retained as ablation configs. The scale-token experiment is separate and uses `train_sgsa` with `configs/sgsa_scale_stage1.yaml` followed by `configs/sgsa_scale_stage2.yaml`; evaluate its trajectories with `train.eval_sgsa`.
+
+```bash
+python -m train.train_sgsa --config configs/sgsa_scale_stage1.yaml
+python -m train.train_sgsa --config configs/sgsa_scale_stage2.yaml
+python -m train.eval_sgsa --config configs/sgsa_scale_stage2.yaml \
+  --checkpoint runs/scale_stage2/best.pt --frames 64
+```
+
 ## Citation
 
 If you find our work useful, please cite:

@@ -106,14 +106,15 @@ def encode_dop(sequence: Path, device, batch_size=4):
     return features
 
 
-def run(model, images, device, satellite_features=None, use_sgga=False):
+def run(model, images, device, satellite_features=None, use_sgga=False, alignment="se3"):
     kwargs = {"satellite_features": satellite_features} if use_sgga else {}
+    kwargs[alignment] = True
     model.sgga_enabled = bool(use_sgga)
     model.eval()
     with torch.inference_mode(), torch.autocast(
             device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
         prediction = model(images[None].to(device), window_size=6, overlap_size=2,
-                           num_iterations=1, no_detach=True, se3=True, **kwargs)
+                           num_iterations=1, no_detach=True, **kwargs)
     centers = prediction["camera_poses"][0, :, :3, 3].float().cpu().numpy()
     del prediction
     return centers.astype(np.float64)
@@ -122,10 +123,20 @@ def run(model, images, device, satellite_features=None, use_sgga=False):
 def evaluate_sequence(sequence: Path, model, device, frames: int, output: Path):
     images, target, source_ids = load_frames(sequence, frames, size=(448, 252))
     satellite_features = encode_dop(sequence, device)
-    baseline = run(model, images, device, use_sgga=False)
-    region = run(model, images, device, satellite_features, use_sgga=True)
-    base_metrics, base_se3, base_sim3 = metrics(baseline, target)
-    region_metrics, region_se3, region_sim3 = metrics(region, target)
+    baseline_se3 = run(model, images, device, use_sgga=False, alignment="se3")
+    region_se3 = run(model, images, device, satellite_features,
+                     use_sgga=True, alignment="se3")
+    baseline_sim3 = run(model, images, device, use_sgga=False, alignment="sim3")
+    region_sim3 = run(model, images, device, satellite_features,
+                      use_sgga=True, alignment="sim3")
+    base_se3_metrics = metrics(baseline_se3, target)[0]
+    base_sim3_metrics = metrics(baseline_sim3, target)[0]
+    region_se3_metrics = metrics(region_se3, target)[0]
+    region_sim3_metrics = metrics(region_sim3, target)[0]
+    base_metrics = {**base_se3_metrics, **{
+        key: value for key, value in base_sim3_metrics.items() if key.startswith("sim3_")}}
+    region_metrics = {**region_se3_metrics, **{
+        key: value for key, value in region_sim3_metrics.items() if key.startswith("sim3_")}}
     result = {
         "sequence": str(sequence), "sampled_frames": len(source_ids),
         "source_frame_ids": source_ids.tolist(),
@@ -136,9 +147,14 @@ def evaluate_sequence(sequence: Path, model, device, frames: int, output: Path):
     label = "_".join(sequence.parts[-2:])
     (output / f"{label}.json").write_text(json.dumps(result, indent=2))
     fig, axes = plt.subplots(1, 2, figsize=(14, 6), constrained_layout=True)
-    for ax, (aligned_base, aligned_region, title) in zip(
-            axes, ((base_se3, region_se3, "SE(3) aligned"),
-                   (base_sim3, region_sim3, "Sim(3) aligned"))):
+    for ax, (base, region, alignment, title) in zip(
+            axes, ((baseline_se3, region_se3, "se3", "SE(3) stitched"),
+                   (baseline_sim3, region_sim3, "sim3", "Sim(3) stitched"))):
+        align = rigid_align if alignment == "se3" else sim3_align
+        aligned_base = align(base, target)
+        aligned_region = align(region, target)
+        if alignment == "sim3":
+            aligned_base, aligned_region = aligned_base[0], aligned_region[0]
         ax.plot(target[:, 0], target[:, 1], "k--", lw=2, label="GT")
         ax.plot(aligned_base[:, 0], aligned_base[:, 1], color="#4c78a8", label="LoGeR*")
         ax.plot(aligned_region[:, 0], aligned_region[:, 1], color="#e45756",
@@ -162,6 +178,7 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("--checkpoint", default=None)
     parser.add_argument("--split", default=None)
+    parser.add_argument("--device", default=None)
     parser.add_argument("--frames", type=int, nargs="+", default=[64, 256])
     parser.add_argument("--sequences", nargs="*", default=None)
     args = parser.parse_args()
@@ -170,7 +187,7 @@ def main():
     split_path = Path(args.split or config["split_file"])
     split = json.loads(split_path.read_text())
     sequences = [Path(path) for path in (args.sequences or split["val"])]
-    device = torch.device(config["device"])
+    device = torch.device(args.device or config["device"])
     model = load_region_model(config, checkpoint, device)
     for count in args.frames:
         for sequence in sequences:

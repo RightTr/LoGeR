@@ -64,7 +64,8 @@ def load_model(config, device):
     if config.get("initial_checkpoint"):
         adapter = torch.load(config["initial_checkpoint"], map_location="cpu", weights_only=False)
         model.sgga.load_state_dict(adapter["sgga"], strict=True)
-        model.r2la.load_state_dict(adapter["r2la"], strict=False)
+        if model.r2la_enabled and "r2la" in adapter:
+            model.r2la.load_state_dict(adapter["r2la"], strict=False)
     if config.get("train_only_r2la", False):
         for parameter in model.sgga.parameters():
             parameter.requires_grad_(False)

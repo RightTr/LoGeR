@@ -1,7 +1,5 @@
-variant: R2LA_hierarchical_local_pe
+variant: SGGA_R2LA
 r2la_enabled: true
-train_only_r2la: true
-initial_checkpoint: runs/sgga_c_r2la_fixed_3000_v2/best.pt
 device: cuda:1
 model_config: ckpts/LoGeR_star/original_config.yaml
 loger_checkpoint: ckpts/LoGeR_star/latest.pt
@@ -20,4 +18,4 @@ weight_decay: 0.01
 lambda_global: 0.5
 lambda_rotation: 0.1
 lambda_translation: 10.0
-output: runs/sgga_c_r2la_hierarchical_pe_3000
+output: runs/sgga_r2la_split7_3_3000

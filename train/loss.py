@@ -109,10 +109,11 @@ class LoGeRLoss(torch.nn.Module):
         self.lambda_translation = lambda_translation
 
     def forward(self, predictions, targets):
-        predicted = predictions["local_points"]
+        predicted = predictions.get("raw_local_points", predictions["local_points"])
         target, valid = depth_to_pointmap(targets["depth"], targets["intrinsics"])
 
-        poses, gt_poses = predictions["camera_poses"], targets["poses"]
+        poses = predictions.get("raw_camera_poses", predictions["camera_poses"])
+        gt_poses = targets["poses"]
         valid_frames = torch.isfinite(poses).all((-1, -2)) & torch.isfinite(gt_poses).all((-1, -2))
         valid &= valid_frames[..., None, None] & torch.isfinite(predicted).all(-1)
         sample_valid = valid.flatten(1).any(1)
@@ -132,3 +133,50 @@ class LoGeRLoss(torch.nn.Module):
         total = local + pose + self.lambda_global * global_loss
         return {"total": total, "local": local, "pose": pose, "rotation": rotation,
                 "translation": translation, "global": global_loss, "sequence_scale": scale}
+
+
+def satellite_scale_losses(predictions, targets, gsd, lambda_scale=1.0,
+                           lambda_metric_points=1.0, lambda_metric_translation=0.1):
+    """Supervise one predicted metric scale using metric MovingDrone depth/poses."""
+    raw_points = predictions["raw_local_points"]
+    metric_points = predictions["local_points"]
+    metric_poses = predictions["camera_poses"]
+    log_pixel_pred = predictions["scale_log_pixel"][:, 0]
+
+    target, valid = depth_to_pointmap(targets["depth"], targets["intrinsics"])
+    valid &= torch.isfinite(raw_points).all(-1) & torch.isfinite(target).all(-1)
+    target = torch.where(valid[..., None], target, 0)
+    raw_points = torch.where(valid[..., None], raw_points, 0)
+    with torch.no_grad():
+        gt_metric_scale = estimate_scale(raw_points, target, valid)
+        gsd = torch.as_tensor(gsd, device=raw_points.device, dtype=torch.float32).reshape(-1)
+        gsd = gsd.expand(raw_points.shape[0])
+        alpha_gt = torch.log(gt_metric_scale / gsd.clamp_min(1e-8))
+
+    scale_loss = F.smooth_l1_loss(log_pixel_pred.float(), alpha_gt.float())
+    point_error = (metric_points.float() - target.float()).abs().mean(-1)
+    point_weight = _depth_weights(target, valid)
+    metric_point_loss = (point_error * point_weight).flatten(1).sum(1)
+    metric_point_loss = (metric_point_loss / valid.flatten(1).sum(1).clamp_min(1)).mean()
+
+    pred_rel = torch.linalg.inv(metric_poses[:, :1]) @ metric_poses
+    target_poses = targets["poses"].to(metric_poses.device)
+    target_rel = torch.linalg.inv(target_poses[:, :1]) @ target_poses
+    translation_error = F.huber_loss(
+        pred_rel[:, 1:, :3, 3].float(), target_rel[:, 1:, :3, 3].float(),
+        reduction="none", delta=0.1).mean(-1)
+    metric_translation_loss = translation_error.mean()
+
+    total = (lambda_scale * scale_loss +
+             lambda_metric_points * metric_point_loss +
+             lambda_metric_translation * metric_translation_loss)
+    relative_error = (torch.exp((log_pixel_pred.float() - alpha_gt.float()).clamp(-30, 30)) - 1).abs().mean()
+    return {
+        "total": total,
+        "scale": scale_loss,
+        "metric_points": metric_point_loss,
+        "metric_translation": metric_translation_loss,
+        "pred_metric_scale": predictions["scale_metric"].float().mean(),
+        "gt_metric_scale": gt_metric_scale.float().mean(),
+        "scale_relative_error": relative_error,
+    }
