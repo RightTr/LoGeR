@@ -49,45 +49,38 @@ For evaluation instructions, please refer to:
 
 - [`eval/eval.md`](eval/eval.md)
 
-## MovingDrone SGGA/R2LA Training
+## MovingDrone Satellite Attention Training
 
-The current Satellite-Guided Global Attention workflow uses two sequential stages. LoGeR* stays frozen in both stages.
-
-1. Train SGGA only:
-
-   ```bash
-   python -m train.train_sgga --config configs/sgga_stage1_3000.yaml
-   ```
-
-   The best adapter is saved to `runs/sgga_stage1_split7_3_3000/best.pt`.
-
-2. Load that SGGA checkpoint, freeze SGGA, and train R2LA:
-
-   ```bash
-   python -m train.train_sgga --config configs/r2la_stage2_3000.yaml
-   ```
-
-   The best adapter is saved to `runs/r2la_stage2_split7_3_3000/best.pt`.
-
-Both configs use `configs/MovingDrone_Tiles/split.json`, batch size 1, six-frame windows, overlap 2, stride 10, and 3,000 steps per stage. Validation runs every 100 steps on 24 windows; it is a quick loss check, not a full sequence trajectory evaluation. Run the best checkpoint on all validation sequences with:
+Train the current UAV and satellite joint attention model with:
 
 ```bash
-python -m train.eval_sgga \
-  --config configs/r2la_stage2_3000.yaml \
-  --checkpoint runs/r2la_stage2_split7_3_3000/best.pt \
-  --frames 64
+python -m train.train_alternating_satellite --config configs/alternating_satellite.yaml
 ```
 
-This writes per-sequence trajectory plots and metrics under `runs/r2la_stage2_split7_3_3000/eval_64/`. Pass `--frames 256` for 256-frame evaluation. These run directories already contain checkpoints; before retraining, set each config's `output` to a new directory because the trainer refuses to overwrite existing runs.
-
-`configs/sgga_no_r2la.yaml` and `configs/sgga_r2la_3000.yaml` are retained as ablation configs. The scale-token experiment is separate and uses `train_sgsa` with `configs/sgsa_scale_stage1.yaml` followed by `configs/sgsa_scale_stage2.yaml`; evaluate its trajectories with `train.eval_sgsa`.
-
-```bash
-python -m train.train_sgsa --config configs/sgsa_scale_stage1.yaml
-python -m train.train_sgsa --config configs/sgsa_scale_stage2.yaml
-python -m train.eval_sgsa --config configs/sgsa_scale_stage2.yaml \
-  --checkpoint runs/scale_stage2/best.pt --frames 64
-```
+Each training sample contains 24 consecutive UAV frames. Their GT visible area
+selects one fixed DOP crop; the frozen DINOv2-L encoder runs once before the
+single LoGeR forward call. LoGeR then processes the sequence in six-frame
+windows with two-frame overlap, resetting Satellite hidden tokens from the
+same crop for each window while retaining its own TTT/SWA state. `dop_year`
+may select an available year; when null, the latest year in `meta.json` is used.
+Training windows start every eight frames and are sampled with equal weight
+per scene and then per tile. Validation uses three evenly spaced 24-frame
+windows from each of the nine held-out tiles, with each of the five scenes
+weighted equally in the reported mean. `validation_windows.json` records the
+fixed selection; each validation pass writes per-window, per-tile, and
+per-scene depth, trajectory, pointmap, and geometry-loss metrics.
+Depth and pointmap errors use the sequence scale estimated from GT depth;
+trajectory ATE uses per-window Sim(3) alignment to GT camera centers.
+The crop side is capped at 1036 pixels without resizing; DINOv2-L runs on the
+second GPU, while LoGeR trains on the first with CPU activation offload.
+Each train and validation sample is recorded in `crop_records.jsonl`, including
+the DOP year, file, original size and bounds, 24-frame GT coverage, crop box,
+coverage-to-crop ratios, fraction of sampled GT points inside the crop, and
+crop-to-DOP ratios. Validation uses a **GT Oracle Crop** selected from all 24
+frames; its results therefore assume known GT coverage for crop selection.
+Satellite context is fused across layers and injected before the original point
+and camera decoders. Learned attention pooling over dynamic Satellite tokens is
+a LoGeR adaptation of the Cross3R paper's broadcast injection.
 
 ## Citation
 

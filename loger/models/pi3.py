@@ -10,10 +10,8 @@ from .layers.pos_embed import RoPE2D, PositionGetter
 from .layers.block import BlockRope
 from .layers.attention import FlashAttentionRope
 from .layers.swa import SWA
-from .layers.sgga import SGGA
-from .layers.r2la import R2LA
-from .layers.scale import SatelliteScaleHead
-from .layers.sgsa import SGSA
+from .layers.saa import SatelliteAlternatingAttention
+from .layers.satellite_injection import SatelliteMultiScaleFusion, SatelliteFeatureInjection
 from .layers.transformer_head import TransformerDecoder, LinearPts3d, ContextOnlyTransformerDecoder
 from .layers.camera_head import CameraHead
 from .layers.conv_head import ConvHead
@@ -39,10 +37,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             pi3x_metric: bool = True,
             decoder_gradient_checkpointing: bool = False,
             ttt_gradient_checkpointing: Optional[bool] = None,
-            sgga_enabled: bool = False,
-            r2la_enabled: bool = False,
-            scale_enabled: bool = False,
-            scale_feedback: bool = False,
+            alternating_satellite: bool = False,
+            satellite_injection: bool = False,
         ):
         super().__init__()
 
@@ -129,26 +125,18 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 rope=self.rope
             ) for _ in range(dec_depth)])
         self.dec_embed_dim = dec_embed_dim
-        self.sgga_enabled = bool(sgga_enabled)
-        self.r2la_enabled = bool(r2la_enabled)
-        self.scale_enabled = bool(scale_enabled)
-        self.scale_feedback = bool(scale_feedback)
-        if self.r2la_enabled and not self.sgga_enabled:
-            raise ValueError("R2LA requires SGGA to be enabled")
-        if self.scale_enabled and not self.sgga_enabled:
-            raise ValueError("SGST requires SGGA to be enabled")
-        if self.scale_enabled and self.pi3x and self.pi3x_metric:
-            raise ValueError("SGST and the native Pi3x metric head cannot both scale predictions")
-        if self.sgga_enabled:
-            if dec_embed_dim != 1024:
-                raise ValueError("SGGA requires the 1024D LoGeR-large decoder")
-            self.sgga = SGGA(
-                in_dim=384, region_dim=dec_embed_dim)
-            self.sgsa = SGSA()
-            if self.r2la_enabled:
-                self.r2la = R2LA(in_dim=384, region_dim=dec_embed_dim)
-            if self.scale_enabled:
-                self.sgst = SatelliteScaleHead(dim=dec_embed_dim, geometry_dim=2 * dec_embed_dim)
+        self.alternating_satellite_enabled = bool(alternating_satellite)
+        self.satellite_injection_enabled = bool(satellite_injection)
+        if self.satellite_injection_enabled and not self.alternating_satellite_enabled:
+            raise ValueError("Satellite injection requires alternating satellite attention")
+        if self.alternating_satellite_enabled:
+            self.alternating_satellite = SatelliteAlternatingAttention(
+                global_blocks=[self.decoder[i] for i in range(1, dec_depth, 2)],
+                dim=dec_embed_dim, heads=dec_num_heads)
+        if self.satellite_injection_enabled:
+            self.satellite_fusion = SatelliteMultiScaleFusion(dec_depth // 4)
+            self.satellite_feature_injection = SatelliteFeatureInjection(
+                dec_embed_dim, 2 * dec_embed_dim)
         self.decoder_gradient_checkpointing = bool(decoder_gradient_checkpointing)
         self.ttt_gradient_checkpointing = (
             self.decoder_gradient_checkpointing if ttt_gradient_checkpointing is None
@@ -176,6 +164,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             dec_num_heads=16,
             out_dim=1024,
             rope=self.rope,
+            use_checkpoint=self.decoder_gradient_checkpointing,
         )
         if self.pi3x:
             self.point_head = ConvHead(
@@ -234,7 +223,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             dec_num_heads=16,                # 8
             out_dim=512,
             rope=self.rope,
-            use_checkpoint=False
+            use_checkpoint=self.decoder_gradient_checkpointing
         )
         self.camera_head = CameraHead(dim=512, output_quat=False)
 
@@ -289,29 +278,25 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             insert_after=self.attn_insert_after,
             rope=self.rope,
         )
-        if self.sgga_enabled:
-            for name, parameter in self.named_parameters():
-                prefixes = ("sgga.", "r2la.", "sgst.") if self.scale_enabled else ("sgga.", "r2la.")
-                parameter.requires_grad_(name.startswith(prefixes))
-
-    def train(self, mode=True):
-        super().train(mode)
-        if self.sgga_enabled:
-            self.uav_encoder.eval()
-        return self
+        # The copied even Global blocks replace their originals at runtime.
+        # All executed LoGeR blocks, adapters, heads, and new satellite modules train.
+        if self.alternating_satellite_enabled:
+            for index in range(3, dec_depth, 4):
+                self.decoder[index].requires_grad_(False)
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
         """Load checkpoints using UAVEncoder's key compatibility mapping."""
         remapped = SWA.remap_state_dict(UAVEncoder.remap_state_dict(state_dict))
-        for key in list(remapped):
-            if ((key.startswith("satellite_") and not key.startswith(
-                    "sgga.")) or
-                    key.startswith("pyramid_attention.")):
-                del remapped[key]
         incompatible = super().load_state_dict(remapped, strict=False, assign=assign)
+        if (self.alternating_satellite_enabled and
+                not any(key.startswith("alternating_satellite.joint_blocks.")
+                        for key in remapped)):
+            self.alternating_satellite.initialize_joint_blocks(
+                [self.decoder[i] for i in range(1, len(self.decoder), 2)])
         if strict:
             allowed = ()
-            for prefix in ("sgga.", "r2la.", "sgst."):
+            for prefix in ("alternating_satellite.", "satellite_fusion.",
+                           "satellite_feature_injection."):
                 if not any(key.startswith(prefix) for key in remapped):
                     allowed += (prefix,)
             missing = [key for key in incompatible.missing_keys if not key.startswith(allowed)]
@@ -369,14 +354,12 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
 
     def decode(self, hidden, N, H, W, ttt_dict: Optional[dict] = None, window_size: Optional[int] = None, overlap_size: Optional[int] = None, is_first_window: bool = False,
                turn_off_ttt=False, turn_off_swa=False,
-               sgga_tokens=None,
-               r2la_local_tokens=None,
-               scale_token=None) -> torch.Tensor:
+               alternating_tokens=None) -> torch.Tensor:
         BN, hw, _ = hidden.shape
         B = BN // N
 
         final_output = []
-        region_tokens = sgga_tokens
+        satellite_tokens = alternating_tokens
         
         hidden = hidden.reshape(B*N, hw, -1)
 
@@ -416,6 +399,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         attn_state = ttt_dict.get("attn") if ttt_dict is not None else None
         gate_scales: List[torch.Tensor] = []
         attn_gate_scales: List[torch.Tensor] = []
+        satellite_states = []
         for i in range(len(self.decoder)):
             blk = self.decoder[i]
 
@@ -432,24 +416,38 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 hidden_for_block = hidden
                 pos_for_block = pos_reshaped
 
-            if self.sgga_enabled and i in SGGA.sgga_decoder_indices:
-                stage = SGGA.sgga_decoder_indices.index(i)
-                region_pos = torch.zeros(
-                    B, region_tokens.shape[1], 2, device=pos_for_block.device,
-                    dtype=pos_for_block.dtype)
-                checkpoint_blocks = (self.training and self.decoder_gradient_checkpointing
-                                     and hidden_for_block.requires_grad)
-                base_hidden, sgga_uav, region_tokens, scale_token = self.sgsa(
-                    blk, hidden_for_block, region_tokens, scale_token,
-                    pos_for_block, region_pos,
-                    scale_feedback=self.scale_feedback,
-                    checkpoint_blocks=checkpoint_blocks,
-                )
-                gate = self.sgga.sgga_gates[stage].to(base_hidden.dtype)
-                hidden = base_hidden + gate * (sgga_uav - base_hidden)
-                if self.r2la_enabled and i in R2LA.decoder_indices:
-                    r2la_stage = R2LA.decoder_indices.index(i)
-                    region_tokens = self.r2la(region_tokens, r2la_local_tokens, r2la_stage)
+            if self.alternating_satellite_enabled and i % 2 == 1:
+                global_index = i // 2
+                checkpoint_satellite = (self.training and self.decoder_gradient_checkpointing
+                                        and (hidden_for_block.requires_grad or
+                                             satellite_tokens.requires_grad))
+                if global_index % 2 == 0:
+                    def run_independent(uav, sat, stage=global_index, block=blk,
+                                        xpos=pos_for_block):
+                        return self.alternating_satellite.independent_stage(
+                            stage, block, uav, sat, xpos)
+                    if checkpoint_satellite:
+                        from torch.utils.checkpoint import checkpoint
+                        hidden, satellite_tokens = checkpoint(
+                            run_independent, hidden_for_block, satellite_tokens,
+                            use_reentrant=False)
+                    else:
+                        hidden, satellite_tokens = run_independent(
+                            hidden_for_block, satellite_tokens)
+                    if self.satellite_injection_enabled:
+                        satellite_states.append(satellite_tokens)
+                else:
+                    def run_joint(uav, sat, stage=global_index, xpos=pos_for_block):
+                        return self.alternating_satellite.joint_stage(
+                            stage, uav, sat, xpos)
+                    if checkpoint_satellite:
+                        from torch.utils.checkpoint import checkpoint
+                        hidden, satellite_tokens = checkpoint(
+                            run_joint, hidden_for_block, satellite_tokens,
+                            use_reentrant=False)
+                    else:
+                        hidden, satellite_tokens = run_joint(
+                            hidden_for_block, satellite_tokens)
             elif (self.training and self.decoder_gradient_checkpointing
                     and hidden_for_block.requires_grad):
                 from torch.utils.checkpoint import checkpoint
@@ -561,7 +559,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             avg_gate_scale,
             avg_attn_gate_scale,
             gate_scales,
-            scale_token,
+            satellite_states,
         )
     
     def forward(self, imgs, *args, **kwargs):
@@ -577,8 +575,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         turn_off_swa = kwargs.pop('turn_off_swa', False)
         sim3_scale_mode = kwargs.pop('sim3_scale_mode', 'median')
         satellite_features = kwargs.pop("satellite_features", None)
-        satellite_image_hw = kwargs.pop("satellite_image_hw", None)
-        satellite_gsd = kwargs.pop("satellite_gsd", None)
+        satellite_coords = kwargs.pop("satellite_coords", None)
+        satellite_token_permutation = kwargs.pop("satellite_token_permutation", None)
 
         if sim3 and se3:
             raise ValueError("'sim3' and 'se3' alignments are mutually exclusive; enable only one.")
@@ -606,18 +604,23 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         B, N, C, H, W = imgs.shape
         patch_h, patch_w = H // 14, W // 14
 
-        sgga_base = None
-        r2la_local_tokens = None
-        if self.sgga_enabled:
-            satellite_features = satellite_features.to(
-                self.image_mean.device, non_blocking=True)
-            sgga_base = self.sgga.initialize(satellite_features)
-            if self.r2la_enabled:
-                r2la_local_tokens = self.r2la.prepare_local_tokens(satellite_features)
-            if self.scale_enabled:
-                if self.scale_feedback:
-                    sgga_base = sgga_base + self.sgst.region_embedding(
-                        satellite_image_hw, sgga_base.dtype)
+        alternating_base = None
+        if self.alternating_satellite_enabled:
+            if satellite_features is None:
+                raise ValueError("alternating_satellite requires DINOv2-L patch tokens")
+            alternating_base = self.alternating_satellite.initialize(
+                satellite_features.to(self.image_mean.device, non_blocking=True),
+                satellite_coords.to(self.image_mean.device, non_blocking=True)
+                if satellite_coords is not None else None)
+            if satellite_token_permutation is not None:
+                indices = torch.as_tensor(satellite_token_permutation,
+                                          device=alternating_base.device, dtype=torch.long)
+                if indices.ndim != 1 or indices.numel() != alternating_base.shape[1]:
+                    raise ValueError("Satellite permutation must cover every patch token")
+                if not torch.equal(indices.sort().values,
+                                   torch.arange(indices.numel(), device=indices.device)):
+                    raise ValueError("Satellite permutation must contain each token index once")
+                alternating_base = alternating_base.index_select(1, indices)
         # --- Unified Windowed Inference ---
         if window_size <= 0 or window_size >= N:
             windows = [(0, N)]
@@ -661,8 +664,6 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         all_predictions = []
         all_gate_scales: List[torch.Tensor] = []
         all_attn_gate_scales: List[torch.Tensor] = []
-        all_scale_log_pixels: List[torch.Tensor] = []
-        all_metric_scales: List[torch.Tensor] = []
         
         windows_iter = windows
         for window_idx, (start_idx, end_idx) in enumerate(windows_iter):
@@ -716,9 +717,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                         "ttt": ttt_state,
                         "attn": attn_state,
                     }
-                window_scale_token = (self.sgst.initialize(satellite_image_hw)
-                                      if self.scale_enabled else None)
-                hidden, pos, ttt_output_info, decode_avg_gate_scale, decode_avg_attn_gate_scale, _decode_gate_scales, window_scale_token = self.decode(
+                hidden, pos, ttt_output_info, decode_avg_gate_scale, decode_avg_attn_gate_scale, _decode_gate_scales, satellite_states = self.decode(
                     hidden_input, Nw, H, W,
                     ttt_dict=ttt_dict,
                     window_size=window_size,
@@ -726,9 +725,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                     is_first_window=(start_idx == 0),
                     turn_off_ttt=turn_off_ttt,
                     turn_off_swa=turn_off_swa,
-                    sgga_tokens=sgga_base,
-                    r2la_local_tokens=r2la_local_tokens,
-                    scale_token=window_scale_token,
+                    alternating_tokens=alternating_base,
                 )
                 if decode_avg_gate_scale is not None:
                     all_gate_scales.append(decode_avg_gate_scale.detach().cpu())
@@ -746,17 +743,10 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             # If for some reason decoding didn't produce hidden (e.g., empty window), skip this window
             if hidden is None:
                 continue
-            if self.scale_enabled:
-                patch_count = patch_h * patch_w
-                geometry_tokens = hidden[:, -patch_count:, :]
-                geometry_tokens = geometry_tokens.reshape(
-                    B, Nw * patch_count, geometry_tokens.shape[-1])
-                window_log_pixel_scale, window_metric_scale = self.sgst.predict(
-                    window_scale_token, geometry_tokens, satellite_gsd)
-                all_scale_log_pixels.append(window_log_pixel_scale)
-                all_metric_scales.append(window_metric_scale)
-            else:
-                window_metric_scale = None
+            if self.satellite_injection_enabled:
+                context = self.satellite_fusion(satellite_states)
+                hidden = self.satellite_feature_injection(
+                    hidden.reshape(B, Nw, *hidden.shape[1:]), context).reshape_as(hidden)
             point_hidden = self.point_decoder(hidden, xpos=pos)
             if self.use_conf and self.conf_decoder is not None:
                 conf_hidden = self.conf_decoder(hidden, xpos=pos)
@@ -819,14 +809,6 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
 
             raw_local_points = local_points
             raw_camera_poses = camera_poses
-            if self.scale_enabled:
-                scale_points = window_metric_scale.to(local_points.dtype).view(B, 1, 1, 1, 1)
-                scale_translation = window_metric_scale.to(camera_poses.dtype).view(B, 1, 1)
-                local_points = local_points * scale_points
-                scaled_translation = camera_poses[..., :3, 3] * scale_translation
-                scaled_top = torch.cat((camera_poses[..., :3, :3],
-                                        scaled_translation[..., None]), dim=-1)
-                camera_poses = torch.cat((scaled_top, camera_poses[..., 3:4, :]), dim=-2)
 
             # unproject local points using camera poses
             with torch.autocast(device_type='cuda', enabled=False):
@@ -875,9 +857,6 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             merged["avg_gate_scale"] = torch.stack(all_gate_scales).mean()
         if all_attn_gate_scales:
             merged["attn_gate_scale"] = torch.stack(all_attn_gate_scales).mean()
-        if self.scale_enabled:
-            merged["scale_log_pixel"] = torch.stack(all_scale_log_pixels, dim=1)
-            merged["scale_metric"] = torch.stack(all_metric_scales, dim=1)
         return merged
 
     def _merge_windowed_predictions(self, all_predictions, window_size, overlap_size):
@@ -892,7 +871,9 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
 
         merged_predictions = {}
         keys = list(all_predictions[0].keys())
-        sequence_keys = {"points", "local_points", "conf", "camera_poses", "local_camera_poses", "camera_qvec", "local_camera_qvec"}
+        sequence_keys = {"points", "local_points", "raw_local_points", "conf",
+                         "camera_poses", "raw_camera_poses", "local_camera_poses",
+                         "camera_qvec", "local_camera_qvec"}
         for key in keys:
             # Collect window tensors
             window_tensors = [pred.get(key, None) for pred in all_predictions]

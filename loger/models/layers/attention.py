@@ -491,7 +491,8 @@ class FlashAttentionRope(AttentionRope):
         x = self.proj_drop(x)
         return x
 
-    def forward(self, x: Tensor, attn_bias=None, xpos=None, attn_mask=None) -> Tensor:
+    def forward(self, x: Tensor, attn_bias=None, xpos=None, attn_mask=None,
+                rope_token_count=None) -> Tensor:
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, C // self.num_heads).transpose(1, 3)
 
@@ -500,8 +501,16 @@ class FlashAttentionRope(AttentionRope):
         q, k = self.q_norm(q).to(v.dtype), self.k_norm(k).to(v.dtype)
 
         if self.rope is not None:
-            q = self.rope(q, xpos)
-            k = self.rope(k, xpos)
+            if rope_token_count is None:
+                q = self.rope(q, xpos)
+                k = self.rope(k, xpos)
+            else:
+                if xpos is None or xpos.shape[1] != rope_token_count:
+                    raise ValueError("xpos must contain UAV positions only")
+                q = torch.cat((self.rope(q[:, :, :rope_token_count], xpos),
+                               q[:, :, rope_token_count:]), dim=2)
+                k = torch.cat((self.rope(k[:, :, :rope_token_count], xpos),
+                               k[:, :, rope_token_count:]), dim=2)
 
         # If attn_mask (block_mask) is provided and flex_attention is available, use it
         # If attn_mask (block_mask) is provided and flex_attention is available, use it

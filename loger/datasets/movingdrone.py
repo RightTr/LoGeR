@@ -14,11 +14,13 @@ from .base import BaseSequenceDataset
 
 
 class MovingDroneDataset(BaseSequenceDataset):
-    def __init__(self, sequence_paths, output="rgb", dop_year="2023", **kwargs):
+    def __init__(self, sequence_paths, output="rgb", dop_year=None,
+                 satellite_crop_max_side=1036, **kwargs):
         if output not in ("rgb", "pose", "geometry", "training"):
             raise ValueError("output must be rgb, pose, geometry, or training")
         self.output = output
-        self.dop_year = str(dop_year)
+        self.dop_year = None if dop_year is None else str(dop_year)
+        self.satellite_crop_max_side = int(satellite_crop_max_side)
         self.scene_cache = {}
         self.paths = [Path(path) for path in sequence_paths]
         super().__init__(self.paths, **kwargs)
@@ -115,10 +117,20 @@ class MovingDroneDataset(BaseSequenceDataset):
                 depth[raw == 0] = 0
                 depth = cv2.resize(depth, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
                 depths.append(torch.from_numpy(depth.copy()))
+            depths = torch.stack(depths)
+            crop_box, crop_metrics = self.satellite_gt_crop_box(
+                sequence, pose_mats, depths, K, return_metrics=True)
+            dop = self.load_dop(sequence)
             return {
                 "poses": relative_poses,
-                "depth": torch.stack(depths),
+                "depth": depths,
                 "K": K.expand(len(frame_ids), -1, -1).clone(),
+                "satellite_crop_box": crop_box,
+                "satellite_crop_metrics": crop_metrics,
+                "satellite_dop_path": dop["dop_path"],
+                "satellite_dop_year": dop["dop_year"],
+                "satellite_dop_bounds": dop["dop_bounds"],
+                "satellite_dop_size_hw": dop["dop_size_hw"],
             }
 
         values = {
@@ -194,16 +206,81 @@ class MovingDroneDataset(BaseSequenceDataset):
             }
         return values
 
+    def satellite_gt_crop_box(self, sequence, poses, depths, intrinsics,
+                              return_metrics=False):
+        """Bound GT visible 3D points on the original DOP pixel grid."""
+        dop = self.load_dop(sequence)
+        xmin, ymin, xmax, ymax = dop["dop_bounds"].tolist()
+        height, width = dop["dop_size_hw"].tolist()
+        step = 8
+        yy, xx = torch.meshgrid(
+            torch.arange(0, depths.shape[-2], step, dtype=torch.float32),
+            torch.arange(0, depths.shape[-1], step, dtype=torch.float32), indexing="ij")
+        pixels = torch.stack((xx, yy, torch.ones_like(xx)), dim=-1).reshape(-1, 3)
+        rays = pixels @ torch.linalg.inv(intrinsics).T
+        visible = []
+        for pose, depth in zip(poses, depths):
+            sampled = depth[::step, ::step].reshape(-1)
+            valid = torch.isfinite(sampled) & (sampled > 0)
+            if valid.any():
+                local = rays[valid] * sampled[valid, None]
+                visible.append(local @ pose[:3, :3].T + pose[:3, 3])
+        depth_sample_count = sum(points.shape[0] for points in visible)
+        if visible:
+            xy = torch.cat(visible)[:, :2]
+        else:
+            xy = poses[:, :2, 3]
+        pixel_x = (xy[:, 0] - xmin) * ((width - 1) / (xmax - xmin))
+        pixel_y = (ymax - xy[:, 1]) * ((height - 1) / (ymax - ymin))
+        coords = torch.stack((pixel_x, pixel_y), dim=-1)
+        low = torch.quantile(coords, .02, dim=0)
+        high = torch.quantile(coords, .98, dim=0)
+        center = ((low + high) / 2).tolist()
+        span = ((high - low) * 1.2).tolist()
+        max_side = max(14, self.satellite_crop_max_side // 14 * 14)
+        sizes = [min(full // 14 * 14, max(min(518, max_side),
+                                        min(max_side, int(extent + 13) // 14 * 14)))
+                 for full, extent in zip((width, height), span)]
+        origins = []
+        for middle, size, full in zip(center, sizes, (width, height)):
+            origin = round((middle - size / 2) / 14) * 14
+            origins.append(max(0, min(origin, full - size)))
+        left, top = origins
+        crop_box = torch.tensor((left, top, left + sizes[0], top + sizes[1]),
+                                dtype=torch.long)
+        if not return_metrics:
+            return crop_box
+        inside = ((coords[:, 0] >= crop_box[0]) & (coords[:, 0] < crop_box[2]) &
+                  (coords[:, 1] >= crop_box[1]) & (coords[:, 1] < crop_box[3]))
+        crop_size = torch.tensor(sizes, dtype=torch.float32)
+        metrics = {
+            "gt_coverage_box_xyxy": torch.stack((low[0], low[1], high[0], high[1])),
+            "gt_coverage_size_wh": high - low,
+            "crop_size_wh": torch.tensor(sizes, dtype=torch.long),
+            "coverage_to_crop_ratio_xy": (high - low) / crop_size,
+            "crop_to_dop_ratio_xy": crop_size / torch.tensor((width, height)),
+            "crop_to_dop_area_ratio": crop_size.prod() / (width * height),
+            "gt_visible_fraction_inside_crop": inside.float().mean(),
+            "gt_depth_sample_count": torch.tensor(depth_sample_count),
+        }
+        return crop_box, metrics
+
     def load_dop(self, sequence):
         cache = self.scene_cache.setdefault(sequence, {})
         if "dop" not in cache:
             meta = json.loads((sequence / "meta.json").read_text())
-            dop = meta["dops"][f"dop_{self.dop_year}"]
+            dops = meta["dops"]
+            dop_key = (f"dop_{self.dop_year}" if self.dop_year is not None
+                       else sorted(dops)[-1])
+            if dop_key not in dops:
+                raise KeyError(f"DOP {dop_key} is unavailable for {sequence}")
+            dop = dops[dop_key]
             path = sequence / dop["file"]
             with rasterio.open(path) as image:
                 size = torch.tensor([image.height, image.width], dtype=torch.long)
             cache["dop"] = {
                 "dop_path": str(path),
+                "dop_year": dop_key.removeprefix("dop_"),
                 "dop_bounds": torch.tensor(dop["bounds"], dtype=torch.float32),
                 "dop_size_hw": size,
             }

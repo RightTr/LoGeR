@@ -351,9 +351,14 @@ class BlockRope(nn.Module):
         x = x + self.ls2(self.mlp(self.norm2(x)))
         return x
 
-    def forward(self, x: Tensor, xpos=None, attn_mask=None) -> Tensor:
+    def forward(self, x: Tensor, xpos=None, attn_mask=None,
+                rope_token_count=None) -> Tensor:
         def attn_residual_func(x: Tensor) -> Tensor:
-            return self.ls1(self.attn(self.norm1(x), xpos=xpos, attn_mask=attn_mask))
+            normalized = self.norm1(x)
+            if rope_token_count is None:
+                return self.ls1(self.attn(normalized, xpos=xpos, attn_mask=attn_mask))
+            return self.ls1(self.attn(normalized, xpos=xpos, attn_mask=attn_mask,
+                                       rope_token_count=rope_token_count))
 
         def ffn_residual_func(x: Tensor) -> Tensor:
             return self.ls2(self.mlp(self.norm2(x)))

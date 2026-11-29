@@ -29,6 +29,7 @@ def rotation_geodesic(predicted, target):
     return torch.atan2(sine, cosine)
 
 
+@torch.no_grad()
 def estimate_scale(predicted, target, valid):
     """Detached positive weighted-L1 scale, one value per input sequence."""
     depth = target[..., 2]
@@ -63,27 +64,30 @@ def local_pointmap_loss(predicted, target, valid, scale):
 
 
 def relative_pose_loss(predicted, target, scale, valid_frames, lambda_rotation, lambda_translation):
-    frames = valid_frames.shape[1]
-    indices = torch.triu_indices(frames, frames, offset=1, device=predicted.device)
-    first, second = indices
-    pair_valid = valid_frames[:, first] & valid_frames[:, second]
-    pred_rel = torch.linalg.inv(predicted[:, first]) @ predicted[:, second]
-    target_rel = torch.linalg.inv(target[:, first]) @ target[:, second]
-    rotation = rotation_geodesic(pred_rel[..., :3, :3], target_rel[..., :3, :3])
-    translation = F.huber_loss(
-        pred_rel[..., :3, 3] * scale[:, None, None], target_rel[..., :3, 3],
-        reduction="none", delta=0.1).mean(-1)
-    denominator = pair_valid.sum(1).clamp_min(1)
-    rotation = (rotation * pair_valid).sum(1) / denominator
-    translation = (translation * pair_valid).sum(1) / denominator
-    sample_valid = pair_valid.any(1)
-    if sample_valid.any():
-        rotation = rotation[sample_valid].mean()
-        translation = translation[sample_valid].mean()
-    else:
-        rotation = predicted.sum() * 0
-        translation = predicted.sum() * 0
-    return lambda_rotation * rotation + lambda_translation * translation, rotation, translation
+    # Keep small pose operations in FP32 even under the trainer's BF16 autocast.
+    with torch.autocast(device_type=predicted.device.type, enabled=False):
+        predicted, target, scale = predicted.float(), target.float(), scale.float()
+        frames = valid_frames.shape[1]
+        indices = torch.triu_indices(frames, frames, offset=1, device=predicted.device)
+        first, second = indices
+        pair_valid = valid_frames[:, first] & valid_frames[:, second]
+        pred_rel = torch.linalg.inv(predicted[:, first]) @ predicted[:, second]
+        target_rel = torch.linalg.inv(target[:, first]) @ target[:, second]
+        rotation = rotation_geodesic(pred_rel[..., :3, :3], target_rel[..., :3, :3])
+        translation = F.huber_loss(
+            pred_rel[..., :3, 3] * scale[:, None, None], target_rel[..., :3, 3],
+            reduction="none", delta=0.1).mean(-1)
+        denominator = pair_valid.sum(1).clamp_min(1)
+        rotation = (rotation * pair_valid).sum(1) / denominator
+        translation = (translation * pair_valid).sum(1) / denominator
+        sample_valid = pair_valid.any(1)
+        if sample_valid.any():
+            rotation = rotation[sample_valid].mean()
+            translation = translation[sample_valid].mean()
+        else:
+            rotation = predicted.sum() * 0
+            translation = predicted.sum() * 0
+        return lambda_rotation * rotation + lambda_translation * translation, rotation, translation
 
 
 def global_pointmap_loss(predicted, predicted_poses, target, target_poses, valid, scale):
@@ -133,50 +137,3 @@ class LoGeRLoss(torch.nn.Module):
         total = local + pose + self.lambda_global * global_loss
         return {"total": total, "local": local, "pose": pose, "rotation": rotation,
                 "translation": translation, "global": global_loss, "sequence_scale": scale}
-
-
-def satellite_scale_losses(predictions, targets, gsd, lambda_scale=1.0,
-                           lambda_metric_points=1.0, lambda_metric_translation=0.1):
-    """Supervise one predicted metric scale using metric MovingDrone depth/poses."""
-    raw_points = predictions["raw_local_points"]
-    metric_points = predictions["local_points"]
-    metric_poses = predictions["camera_poses"]
-    log_pixel_pred = predictions["scale_log_pixel"][:, 0]
-
-    target, valid = depth_to_pointmap(targets["depth"], targets["intrinsics"])
-    valid &= torch.isfinite(raw_points).all(-1) & torch.isfinite(target).all(-1)
-    target = torch.where(valid[..., None], target, 0)
-    raw_points = torch.where(valid[..., None], raw_points, 0)
-    with torch.no_grad():
-        gt_metric_scale = estimate_scale(raw_points, target, valid)
-        gsd = torch.as_tensor(gsd, device=raw_points.device, dtype=torch.float32).reshape(-1)
-        gsd = gsd.expand(raw_points.shape[0])
-        alpha_gt = torch.log(gt_metric_scale / gsd.clamp_min(1e-8))
-
-    scale_loss = F.smooth_l1_loss(log_pixel_pred.float(), alpha_gt.float())
-    point_error = (metric_points.float() - target.float()).abs().mean(-1)
-    point_weight = _depth_weights(target, valid)
-    metric_point_loss = (point_error * point_weight).flatten(1).sum(1)
-    metric_point_loss = (metric_point_loss / valid.flatten(1).sum(1).clamp_min(1)).mean()
-
-    pred_rel = torch.linalg.inv(metric_poses[:, :1]) @ metric_poses
-    target_poses = targets["poses"].to(metric_poses.device)
-    target_rel = torch.linalg.inv(target_poses[:, :1]) @ target_poses
-    translation_error = F.huber_loss(
-        pred_rel[:, 1:, :3, 3].float(), target_rel[:, 1:, :3, 3].float(),
-        reduction="none", delta=0.1).mean(-1)
-    metric_translation_loss = translation_error.mean()
-
-    total = (lambda_scale * scale_loss +
-             lambda_metric_points * metric_point_loss +
-             lambda_metric_translation * metric_translation_loss)
-    relative_error = (torch.exp((log_pixel_pred.float() - alpha_gt.float()).clamp(-30, 30)) - 1).abs().mean()
-    return {
-        "total": total,
-        "scale": scale_loss,
-        "metric_points": metric_point_loss,
-        "metric_translation": metric_translation_loss,
-        "pred_metric_scale": predictions["scale_metric"].float().mean(),
-        "gt_metric_scale": gt_metric_scale.float().mean(),
-        "scale_relative_error": relative_error,
-    }
