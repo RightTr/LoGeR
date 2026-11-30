@@ -40,20 +40,16 @@ class SatelliteEncoder(nn.Module):
                 selected = source
             else:
                 left, top, right, bottom = map(int, crop_box)
-                if not (0 <= left < right <= full_width and
-                        0 <= top < bottom <= full_height):
-                    raise ValueError("crop_box must lie inside the original DOP")
                 selected = source.crop((left, top, right, bottom))
             rgb = np.asarray(selected.convert("RGB"), dtype=np.uint8).copy()
         image = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).float().div_(255)
         height = image.shape[-2] // self.patch_size * self.patch_size
         width = image.shape[-1] // self.patch_size * self.patch_size
-        if not height or not width:
-            raise ValueError("Satellite image must be at least 14 x 14 pixels")
         image = image[:, :, :height, :width].to(device)
         features = self.backbone((image - self.mean) / self.std, is_training=True)
         patch_y = top + (torch.arange(height // self.patch_size, device=device) + .5) * self.patch_size
         patch_x = left + (torch.arange(width // self.patch_size, device=device) + .5) * self.patch_size
         yy, xx = torch.meshgrid(patch_y / full_height, patch_x / full_width, indexing="ij")
         coords = torch.stack((xx, yy), dim=-1).reshape(1, -1, 2)
-        return {"features": features["x_norm_patchtokens"], "coords": coords}
+        return {"features": features["x_norm_patchtokens"], "coords": coords,
+                "grid_size": (height // self.patch_size, width // self.patch_size)}

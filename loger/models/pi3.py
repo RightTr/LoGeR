@@ -11,7 +11,7 @@ from .layers.block import BlockRope
 from .layers.attention import FlashAttentionRope
 from .layers.swa import SWA
 from .layers.saa import SatelliteAlternatingAttention
-from .layers.satellite_injection import SatelliteMultiScaleFusion, SatelliteFeatureInjection
+from .layers.satellite_injection import SatelliteMultiScaleFusion, SatelliteFeatureInjection, SatelliteOrthographicHead
 from .layers.transformer_head import TransformerDecoder, LinearPts3d, ContextOnlyTransformerDecoder
 from .layers.camera_head import CameraHead
 from .layers.conv_head import ConvHead
@@ -39,6 +39,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             ttt_gradient_checkpointing: Optional[bool] = None,
             alternating_satellite: bool = False,
             satellite_injection: bool = False,
+            satellite_geometry: bool = False,
         ):
         super().__init__()
 
@@ -127,6 +128,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         self.dec_embed_dim = dec_embed_dim
         self.alternating_satellite_enabled = bool(alternating_satellite)
         self.satellite_injection_enabled = bool(satellite_injection)
+        self.satellite_geometry_enabled = bool(satellite_geometry)
         if self.satellite_injection_enabled and not self.alternating_satellite_enabled:
             raise ValueError("Satellite injection requires alternating satellite attention")
         if self.alternating_satellite_enabled:
@@ -137,6 +139,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             self.satellite_fusion = SatelliteMultiScaleFusion(dec_depth // 4)
             self.satellite_feature_injection = SatelliteFeatureInjection(
                 dec_embed_dim, 2 * dec_embed_dim)
+        if self.satellite_geometry_enabled:
+            self.satellite_geometry_head = SatelliteOrthographicHead(dec_embed_dim)
         self.decoder_gradient_checkpointing = bool(decoder_gradient_checkpointing)
         self.ttt_gradient_checkpointing = (
             self.decoder_gradient_checkpointing if ttt_gradient_checkpointing is None
@@ -296,7 +300,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         if strict:
             allowed = ()
             for prefix in ("alternating_satellite.", "satellite_fusion.",
-                           "satellite_feature_injection."):
+                           "satellite_feature_injection.", "satellite_geometry_head."):
                 if not any(key.startswith(prefix) for key in remapped):
                     allowed += (prefix,)
             missing = [key for key in incompatible.missing_keys if not key.startswith(allowed)]
@@ -576,7 +580,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         sim3_scale_mode = kwargs.pop('sim3_scale_mode', 'median')
         satellite_features = kwargs.pop("satellite_features", None)
         satellite_coords = kwargs.pop("satellite_coords", None)
-        satellite_token_permutation = kwargs.pop("satellite_token_permutation", None)
+        satellite_grid_size = kwargs.pop("satellite_grid_size", None)
 
         if sim3 and se3:
             raise ValueError("'sim3' and 'se3' alignments are mutually exclusive; enable only one.")
@@ -612,15 +616,6 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 satellite_features.to(self.image_mean.device, non_blocking=True),
                 satellite_coords.to(self.image_mean.device, non_blocking=True)
                 if satellite_coords is not None else None)
-            if satellite_token_permutation is not None:
-                indices = torch.as_tensor(satellite_token_permutation,
-                                          device=alternating_base.device, dtype=torch.long)
-                if indices.ndim != 1 or indices.numel() != alternating_base.shape[1]:
-                    raise ValueError("Satellite permutation must cover every patch token")
-                if not torch.equal(indices.sort().values,
-                                   torch.arange(indices.numel(), device=indices.device)):
-                    raise ValueError("Satellite permutation must contain each token index once")
-                alternating_base = alternating_base.index_select(1, indices)
         # --- Unified Windowed Inference ---
         if window_size <= 0 or window_size >= N:
             windows = [(0, N)]
@@ -662,6 +657,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 w2 = [None] * len(self.ttt_insert_after)
 
         all_predictions = []
+        satellite_geometry_prediction = None
         all_gate_scales: List[torch.Tensor] = []
         all_attn_gate_scales: List[torch.Tensor] = []
         
@@ -745,6 +741,9 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 continue
             if self.satellite_injection_enabled:
                 context = self.satellite_fusion(satellite_states)
+                if self.satellite_geometry_enabled and satellite_geometry_prediction is None:
+                    satellite_geometry_prediction = self.satellite_geometry_head(
+                        context, satellite_grid_size)
                 hidden = self.satellite_feature_injection(
                     hidden.reshape(B, Nw, *hidden.shape[1:]), context).reshape_as(hidden)
             point_hidden = self.point_decoder(hidden, xpos=pos)
@@ -853,6 +852,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             )
         else:
             merged = self._merge_windowed_predictions(all_predictions, eff_window_size, eff_overlap)
+        if satellite_geometry_prediction is not None:
+            merged["satellite_geometry"] = satellite_geometry_prediction
         if all_gate_scales:
             merged["avg_gate_scale"] = torch.stack(all_gate_scales).mean()
         if all_attn_gate_scales:

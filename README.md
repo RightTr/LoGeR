@@ -49,38 +49,34 @@ For evaluation instructions, please refer to:
 
 - [`eval/eval.md`](eval/eval.md)
 
-## MovingDrone Satellite Attention Training
-
-Train the current UAV and satellite joint attention model with:
+## MovingDrone Satellite Geometry Training
 
 ```bash
 python -m train.train_alternating_satellite --config configs/alternating_satellite.yaml
 ```
 
-Each training sample contains 24 consecutive UAV frames. Their GT visible area
-selects one fixed DOP crop; the frozen DINOv2-L encoder runs once before the
-single LoGeR forward call. LoGeR then processes the sequence in six-frame
-windows with two-frame overlap, resetting Satellite hidden tokens from the
-same crop for each window while retaining its own TTT/SWA state. `dop_year`
-may select an available year; when null, the latest year in `meta.json` is used.
-Training windows start every eight frames and are sampled with equal weight
-per scene and then per tile. Validation uses three evenly spaced 24-frame
-windows from each of the nine held-out tiles, with each of the five scenes
-weighted equally in the reported mean. `validation_windows.json` records the
-fixed selection; each validation pass writes per-window, per-tile, and
-per-scene depth, trajectory, pointmap, and geometry-loss metrics.
-Depth and pointmap errors use the sequence scale estimated from GT depth;
-trajectory ATE uses per-window Sim(3) alignment to GT camera centers.
-The crop side is capped at 1036 pixels without resizing; DINOv2-L runs on the
-second GPU, while LoGeR trains on the first with CPU activation offload.
-Each train and validation sample is recorded in `crop_records.jsonl`, including
-the DOP year, file, original size and bounds, 24-frame GT coverage, crop box,
-coverage-to-crop ratios, fraction of sampled GT points inside the crop, and
-crop-to-DOP ratios. Validation uses a **GT Oracle Crop** selected from all 24
-frames; its results therefore assume known GT coverage for crop selection.
-Satellite context is fused across layers and injected before the original point
-and camera decoders. Learned attention pooling over dynamic Satellite tokens is
-a LoGeR adaptation of the Cross3R paper's broadcast injection.
+Each sample contains 24 UAV frames and one GT-selected DOP crop. The frozen
+satellite DINOv2-L encoder runs on the second GPU; LoGeR and the trainable
+satellite modules run on the first GPU. The satellite head predicts one
+relative pixel scale `rho`, a dense virtual depth map, a confidence map, and
+one satellite pose relative to the first UAV camera. Its pointmap XY is fixed
+by centered DOP pixels times `rho`.
+
+Registered UAV depth and poses are projected into the DOP grid to create a
+sparse valid mask and a dense-grid target. One scale is fitted jointly from
+sampled UAV and satellite pointmaps, then used for both geometry losses and
+satellite pose translation. The target construction uses DOP bounds; `rho`
+does not receive a GSD label. Validation reports satellite pointmap and depth
+RMSE, satellite-pose translation error, and UAV localization error in the DOP
+coordinate system. The DOP crop itself still uses GT coverage, so these
+numbers describe an oracle-crop setting.
+
+The run keeps three evenly spaced validation windows per tile, aggregates
+metrics equally by scene, and writes each validation pass to JSON. The
+orthographic satellite head predicts pixel-grid depth by interpolating
+learned patch-grid depth logits; this is a LoGeR adaptation rather than an
+exact reproduction of Cross3R's shared point decoder. The pseudo-depth map
+is sparse where the 24 UAV frames do not observe the DOP surface.
 
 ## Citation
 

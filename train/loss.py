@@ -112,7 +112,7 @@ class LoGeRLoss(torch.nn.Module):
         self.lambda_rotation = lambda_rotation
         self.lambda_translation = lambda_translation
 
-    def forward(self, predictions, targets):
+    def forward(self, predictions, targets, satellite=None):
         predicted = predictions.get("raw_local_points", predictions["local_points"])
         target, valid = depth_to_pointmap(targets["depth"], targets["intrinsics"])
 
@@ -129,7 +129,21 @@ class LoGeRLoss(torch.nn.Module):
         gt_poses = torch.where(valid_frames[..., None, None], gt_poses, identity)
         target = torch.where(valid[..., None], target, 0)
         predicted = torch.where(valid[..., None], predicted, 0)
-        scale = estimate_scale(predicted, target, valid)
+        if satellite is None:
+            scale = estimate_scale(predicted, target, valid)
+        else:
+            sat_pred, sat_target, sat_valid = satellite
+            # Estimate one robust scale from both views without sorting every pixel.
+            uav_p = predicted[:, :, ::8, ::8].reshape(predicted.shape[0], -1, 3)
+            uav_t = target[:, :, ::8, ::8].reshape(target.shape[0], -1, 3)
+            uav_v = valid[:, :, ::8, ::8].reshape(valid.shape[0], -1)
+            sat_p = sat_pred[:, ::4, ::4].reshape(sat_pred.shape[0], -1, 3)
+            sat_t = sat_target[:, ::4, ::4].reshape(sat_target.shape[0], -1, 3)
+            sat_v = sat_valid[:, ::4, ::4].reshape(sat_valid.shape[0], -1)
+            joint_p = torch.cat((uav_p, sat_p), dim=1)[:, None, None]
+            joint_t = torch.cat((uav_t, sat_t), dim=1)[:, None, None]
+            joint_v = torch.cat((uav_v, sat_v), dim=1)[:, None, None]
+            scale = estimate_scale(joint_p, joint_t, joint_v)
         local = local_pointmap_loss(predicted, target, valid, scale)
         pose, rotation, translation = relative_pose_loss(
             poses, gt_poses, scale, valid_frames, self.lambda_rotation, self.lambda_translation)

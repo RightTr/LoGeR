@@ -98,7 +98,9 @@ def main():
         "by_sequence": by_sequence,
         "windows": records,
     }
-    output = run / "validation_step_original.json"
+    validation_dir = run / "val_monnitor"
+    validation_dir.mkdir(exist_ok=True)
+    output = validation_dir / "validation_step_original.json"
     temporary = output.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(result, indent=2))
     temporary.replace(output)

@@ -123,6 +123,7 @@ class MovingDroneDataset(BaseSequenceDataset):
             dop = self.load_dop(sequence)
             return {
                 "poses": relative_poses,
+                "absolute_poses": pose_mats,
                 "depth": depths,
                 "K": K.expand(len(frame_ids), -1, -1).clone(),
                 "satellite_crop_box": crop_box,
