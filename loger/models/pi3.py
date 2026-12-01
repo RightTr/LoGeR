@@ -12,6 +12,11 @@ from .layers.attention import FlashAttentionRope
 from .layers.swa import SWA
 from .layers.saa import SatelliteAlternatingAttention
 from .layers.satellite_injection import SatelliteMultiScaleFusion, SatelliteFeatureInjection, SatelliteOrthographicHead
+from .layers.recurrent_sah import (RecurrentSAH, align_chunk_geometry,
+                                   apply_geo_alignment, se3_chunk_transform)
+from .layers.recurrent_rho import RecurrentRhoHead, correct_chunk_scale
+from .layers.satellite_spatial_injection import SatelliteSpatialInjection
+from .layers.spm import SatelliteProbabilisticMatchingHead, sample_uav_patch_queries
 from .layers.transformer_head import TransformerDecoder, LinearPts3d, ContextOnlyTransformerDecoder
 from .layers.camera_head import CameraHead
 from .layers.conv_head import ConvHead
@@ -40,6 +45,11 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             alternating_satellite: bool = False,
             satellite_injection: bool = False,
             satellite_geometry: bool = False,
+            recurrent_alignment: bool = False,
+            recurrent_rho: bool = False,
+            satellite_injection_mode: str = "original",
+            matching_enabled: bool = False,
+            matching_hidden_dim: int = 256,
         ):
         super().__init__()
 
@@ -129,6 +139,16 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         self.alternating_satellite_enabled = bool(alternating_satellite)
         self.satellite_injection_enabled = bool(satellite_injection)
         self.satellite_geometry_enabled = bool(satellite_geometry)
+        self.recurrent_alignment_enabled = bool(recurrent_alignment)
+        self.recurrent_rho_enabled = bool(recurrent_rho)
+        self.satellite_injection_mode = satellite_injection_mode
+        self.matching_enabled = bool(matching_enabled)
+        if self.matching_enabled:
+            self.satellite_matching_head = SatelliteProbabilisticMatchingHead(
+                dec_embed_dim, dec_embed_dim, matching_hidden_dim)
+        if self.recurrent_rho_enabled and (not self.satellite_geometry_enabled or
+                                           (self.pi3x and self.pi3x_metric)):
+            raise ValueError("Recurrent rho requires the satellite head and no Pi3X metric scaling")
         if self.satellite_injection_enabled and not self.alternating_satellite_enabled:
             raise ValueError("Satellite injection requires alternating satellite attention")
         if self.alternating_satellite_enabled:
@@ -141,6 +161,15 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 dec_embed_dim, 2 * dec_embed_dim)
         if self.satellite_geometry_enabled:
             self.satellite_geometry_head = SatelliteOrthographicHead(dec_embed_dim)
+        if self.recurrent_alignment_enabled:
+            self.recurrent_sah = RecurrentSAH(
+                uav_dim=2 * dec_embed_dim, sat_dim=dec_embed_dim)
+        if self.recurrent_rho_enabled:
+            self.recurrent_rho_head = RecurrentRhoHead(
+                uav_dim=2 * dec_embed_dim, satellite_dim=dec_embed_dim)
+        if self.satellite_injection_mode == "spatial_d36":
+            self.satellite_spatial_injection = SatelliteSpatialInjection(
+                uav_dim=2 * dec_embed_dim, satellite_dim=dec_embed_dim)
         self.decoder_gradient_checkpointing = bool(decoder_gradient_checkpointing)
         self.ttt_gradient_checkpointing = (
             self.decoder_gradient_checkpointing if ttt_gradient_checkpointing is None
@@ -300,7 +329,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         if strict:
             allowed = ()
             for prefix in ("alternating_satellite.", "satellite_fusion.",
-                           "satellite_feature_injection.", "satellite_geometry_head."):
+                           "satellite_feature_injection.", "satellite_geometry_head.",
+                           "recurrent_sah.", "satellite_matching_head."):
                 if not any(key.startswith(prefix) for key in remapped):
                     allowed += (prefix,)
             missing = [key for key in incompatible.missing_keys if not key.startswith(allowed)]
@@ -358,7 +388,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
 
     def decode(self, hidden, N, H, W, ttt_dict: Optional[dict] = None, window_size: Optional[int] = None, overlap_size: Optional[int] = None, is_first_window: bool = False,
                turn_off_ttt=False, turn_off_swa=False,
-               alternating_tokens=None) -> torch.Tensor:
+               alternating_tokens=None, capture_d10=False) -> torch.Tensor:
         BN, hw, _ = hidden.shape
         B = BN // N
 
@@ -404,6 +434,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         gate_scales: List[torch.Tensor] = []
         attn_gate_scales: List[torch.Tensor] = []
         satellite_states = []
+        d10_features = d10_satellite_tokens = None
         for i in range(len(self.decoder)):
             blk = self.decoder[i]
 
@@ -460,6 +491,10 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                     use_reentrant=False)
             else:
                 hidden = blk(hidden_for_block, xpos=pos_for_block)
+
+            if capture_d10 and i == 9:
+                d10_features = hidden.reshape(B, N, hw, -1)[:, :, self.patch_start_idx:]
+                d10_satellite_tokens = satellite_tokens
 
             if ttt_state is not None and i in ttt_state.get("insert_after", []):
                 # Help static analyzers: ensure non-None
@@ -564,6 +599,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             avg_attn_gate_scale,
             gate_scales,
             satellite_states,
+            d10_features,
+            d10_satellite_tokens,
         )
     
     def forward(self, imgs, *args, **kwargs):
@@ -581,6 +618,16 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         satellite_features = kwargs.pop("satellite_features", None)
         satellite_coords = kwargs.pop("satellite_coords", None)
         satellite_grid_size = kwargs.pop("satellite_grid_size", None)
+        sah_steps = kwargs.pop("sah_steps", None)
+        sah_recurrence = kwargs.pop("sah_recurrence", "full")
+        satellite_center_xy = kwargs.pop("satellite_center_xy", None)
+        satellite_span_xy = kwargs.pop("satellite_span_xy", None)
+        return_window_predictions = kwargs.pop("return_window_predictions", False)
+        return_d10_features = kwargs.pop("return_d10_features", False)
+        matching_queries_per_chunk = kwargs.pop("matching_queries_per_chunk", 96)
+
+        if self.recurrent_alignment_enabled:
+            se3 = True
 
         if sim3 and se3:
             raise ValueError("'sim3' and 'se3' alignments are mutually exclusive; enable only one.")
@@ -657,7 +704,12 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 w2 = [None] * len(self.ttt_insert_after)
 
         all_predictions = []
+        matching_windows = []
         satellite_geometry_prediction = None
+        alignment_state = alignment_hidden = None
+        alignment_chunks = []
+        rho_windows = []
+        initial_rho = log_rho_state = None
         all_gate_scales: List[torch.Tensor] = []
         all_attn_gate_scales: List[torch.Tensor] = []
         
@@ -713,7 +765,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                         "ttt": ttt_state,
                         "attn": attn_state,
                     }
-                hidden, pos, ttt_output_info, decode_avg_gate_scale, decode_avg_attn_gate_scale, _decode_gate_scales, satellite_states = self.decode(
+                hidden, pos, ttt_output_info, decode_avg_gate_scale, decode_avg_attn_gate_scale, _decode_gate_scales, satellite_states, d10_features, d10_satellite_tokens = self.decode(
                     hidden_input, Nw, H, W,
                     ttt_dict=ttt_dict,
                     window_size=window_size,
@@ -722,6 +774,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                     turn_off_ttt=turn_off_ttt,
                     turn_off_swa=turn_off_swa,
                     alternating_tokens=alternating_base,
+                    capture_d10=return_d10_features or self.matching_enabled,
                 )
                 if decode_avg_gate_scale is not None:
                     all_gate_scales.append(decode_avg_gate_scale.detach().cpu())
@@ -739,6 +792,17 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             # If for some reason decoding didn't produce hidden (e.g., empty window), skip this window
             if hidden is None:
                 continue
+            if self.matching_enabled:
+                d10_grid = d10_features.reshape(B, Nw, patch_h, patch_w, -1)
+                queries, indices = sample_uav_patch_queries(
+                    d10_grid, matching_queries_per_chunk)
+                matching = self.satellite_matching_head(
+                    queries, d10_satellite_tokens, satellite_coords,
+                    satellite_grid_size)
+                matching_windows.append({**matching, "query_indices": indices,
+                                         "uav_grid_size": (patch_h, patch_w),
+                                         "satellite_grid_size": satellite_grid_size,
+                                         "frame_range": (start_idx, end_idx)})
             if self.satellite_injection_enabled:
                 context = self.satellite_fusion(satellite_states)
                 if self.satellite_geometry_enabled and satellite_geometry_prediction is None:
@@ -746,13 +810,17 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                         context, satellite_grid_size)
                 hidden = self.satellite_feature_injection(
                     hidden.reshape(B, Nw, *hidden.shape[1:]), context).reshape_as(hidden)
+                if self.satellite_injection_mode == "spatial_d36":
+                    hidden = self.satellite_spatial_injection(
+                        hidden.reshape(B, Nw, *hidden.shape[1:]), context,
+                        satellite_coords, satellite_grid_size).reshape_as(hidden)
             point_hidden = self.point_decoder(hidden, xpos=pos)
             if self.use_conf and self.conf_decoder is not None:
                 conf_hidden = self.conf_decoder(hidden, xpos=pos)
             else:
                 conf_hidden = None
             
-            if self.pi3x and self.pi3x_metric:
+            if self.pi3x and self.pi3x_metric and not self.recurrent_alignment_enabled:
                 hw = hidden.shape[1]
                 pos_hw = pos.reshape(B, Nw*hw, -1)
                 metric_hidden = self.metric_decoder(self.metric_token.repeat(B, 1, 1), hidden.reshape(B, Nw*hw, -1), xpos=pos_hw[:, 0:1], ypos=pos_hw)
@@ -793,7 +861,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 local_camera_qvec = None
 
                 # metric
-                if self.pi3x and self.pi3x_metric and metric_hidden is not None:
+                if metric_hidden is not None:
                     metric = self.metric_head(metric_hidden.float()).reshape(B).exp()
                     
                     # apply metric to points and camera poses
@@ -809,9 +877,51 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             raw_local_points = local_points
             raw_camera_poses = camera_poses
 
+            if self.recurrent_rho_enabled:
+                if initial_rho is None:
+                    initial_rho = satellite_geometry_prediction["rho"]
+                    log_rho_state = initial_rho.log()
+                    delta_log_rho = torch.zeros_like(log_rho_state)
+                else:
+                    uav_views = hidden.reshape(B, Nw, hidden.shape[1], -1)
+                    uav_views = uav_views[:, :, self.patch_start_idx:].mean(dim=2)
+                    log_rho_state, delta_log_rho = self.recurrent_rho_head(
+                        uav_views, context, log_rho_state)
+                rho = log_rho_state.exp()
+                scale_factor = initial_rho / rho
+                local_points, camera_poses = correct_chunk_scale(
+                    raw_local_points, raw_camera_poses, scale_factor)
+                rho_windows.append({"frame_range": (start_idx, end_idx),
+                                    "rho": rho, "delta_log_rho": delta_log_rho,
+                                    "scale_factor": scale_factor,
+                                    "raw_local_points": raw_local_points,
+                                    "raw_camera_poses": raw_camera_poses})
+
+            if self.recurrent_alignment_enabled:
+                previous_overlap = (None if not alignment_chunks else
+                                    alignment_chunks[-1]["aligned_camera_poses"]
+                                    [:, -eff_overlap:])
+                aligned_poses, anchors, anchor_valid = align_chunk_geometry(
+                    camera_poses, local_points, previous_overlap)
+                uav_views = hidden.reshape(B, Nw, hidden.shape[1], -1)
+                uav_views = uav_views[:, :, self.patch_start_idx:].mean(dim=2)
+                sah = self.recurrent_sah(
+                    uav_views, context,
+                    state=alignment_state if sah_recurrence != "independent" else None,
+                    memory=alignment_hidden if sah_recurrence == "full" else None,
+                    steps=sah_steps)
+                alignment_state, alignment_hidden = sah["state"], sah["memory"]
+                sah["frame_range"] = (start_idx, end_idx)
+                sah["aligned_camera_poses"] = aligned_poses
+                sah["geometry_anchors"] = anchors
+                sah["geometry_valid"] = anchor_valid
+                sah["local_depth_sample"] = local_points[:, :, ::8, ::8, 2]
+                alignment_chunks.append(sah)
+
             # unproject local points using camera poses
             with torch.autocast(device_type='cuda', enabled=False):
-                points = torch.einsum('bnij, bnhwj -> bnhwi', camera_poses, homogenize_points(local_points))[..., :3]
+                reference_poses = aligned_poses if self.recurrent_alignment_enabled else camera_poses
+                points = torch.einsum('bnij, bnhwj -> bnhwi', reference_poses, homogenize_points(local_points))[..., :3]
 
 
             def maybe_detach(t, no_detach=no_detach):
@@ -823,7 +933,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 points=maybe_detach(points, no_detach=no_detach),
                 local_points=maybe_detach(local_points, no_detach=no_detach),
                 conf=maybe_detach(conf, no_detach=no_detach),
-                camera_poses=maybe_detach(camera_poses, no_detach=no_detach),
+                camera_poses=maybe_detach(reference_poses, no_detach=no_detach),
                 local_camera_poses=maybe_detach(local_camera_poses, no_detach=no_detach),
                 camera_qvec=maybe_detach(camera_qvec, no_detach=no_detach),
                 local_camera_qvec=maybe_detach(local_camera_qvec, no_detach=no_detach),
@@ -831,13 +941,18 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 raw_local_points=maybe_detach(raw_local_points, no_detach=no_detach),
                 raw_camera_poses=maybe_detach(raw_camera_poses, no_detach=no_detach),
             )
+            if return_d10_features:
+                pred_dict["d10_uav_features"] = maybe_detach(
+                    d10_features.reshape(B, Nw, patch_h, patch_w, -1))
             all_predictions.append(pred_dict)
 
         # Merge windowed predictions
         # When reset is enabled but explicit Sim3/SE3 alignment is off, keep each reset block
         # in a stable rigid frame by applying one estimated transform per block.
         align_on_resets_without_explicit_pose = reset_every > 0 and not sim3 and not se3
-        if sim3:
+        if self.recurrent_alignment_enabled:
+            merged = self._merge_windowed_predictions(all_predictions, eff_window_size, eff_overlap)
+        elif sim3:
             merged = self._merge_windowed_predictions_sim3(
                 all_predictions, 
                 allow_scale=True, 
@@ -854,6 +969,39 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             merged = self._merge_windowed_predictions(all_predictions, eff_window_size, eff_overlap)
         if satellite_geometry_prediction is not None:
             merged["satellite_geometry"] = satellite_geometry_prediction
+        if matching_windows:
+            merged["matching_windows"] = matching_windows
+        if rho_windows:
+            merged["initial_rho"] = initial_rho
+            merged["chunk_rhos"] = torch.stack([item["rho"] for item in rho_windows], dim=1)
+            merged["chunk_log_rho_deltas"] = torch.stack(
+                [item["delta_log_rho"] for item in rho_windows], dim=1)
+            merged["chunk_scale_factors"] = torch.stack(
+                [item["scale_factor"] for item in rho_windows], dim=1)
+            merged["rho_windows"] = rho_windows
+        if alignment_chunks:
+            merged["reference_camera_poses"] = merged["camera_poses"]
+            merged["reference_points"] = merged["points"]
+            merged["alignment_chunks"] = alignment_chunks
+            merged["alignment_state"] = alignment_state
+            merged["alignment_memory"] = alignment_hidden
+            if satellite_center_xy is not None and satellite_span_xy is not None:
+                device = alignment_state.device
+                geo_poses, geo_points = apply_geo_alignment(
+                    merged["reference_camera_poses"].to(device),
+                    merged["reference_points"].to(device),
+                    alignment_chunks[-1]["decoded"],
+                    satellite_center_xy.to(device).float(),
+                    satellite_span_xy.to(device).float())
+                merged["geo_camera_poses"] = geo_poses
+                merged["geo_points"] = geo_points
+                merged["geo_z_is_relative"] = True
+        if return_window_predictions:
+            merged["window_predictions"] = [
+                {"frame_range": frame_range,
+                 "camera_poses": prediction["camera_poses"],
+                 "local_points": prediction["local_points"]}
+                for frame_range, prediction in zip(windows, all_predictions)]
         if all_gate_scales:
             merged["avg_gate_scale"] = torch.stack(all_gate_scales).mean()
         if all_attn_gate_scales:
@@ -874,7 +1022,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         keys = list(all_predictions[0].keys())
         sequence_keys = {"points", "local_points", "raw_local_points", "conf",
                          "camera_poses", "raw_camera_poses", "local_camera_poses",
-                         "camera_qvec", "local_camera_qvec"}
+                         "camera_qvec", "local_camera_qvec", "d10_uav_features"}
         for key in keys:
             # Collect window tensors
             window_tensors = [pred.get(key, None) for pred in all_predictions]
@@ -1037,6 +1185,11 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
 
             prev_frames = prev_cam.shape[1]
             prev_idx = max(prev_frames - overlap, 0)
+
+            if not current_allow_scale:
+                rotation, translation = se3_chunk_transform(
+                    prev_cam[:, prev_idx:], curr_cam)
+                return torch.ones_like(one_scale), rotation.to(dtype), translation.to(dtype)
 
             prev_pose = prev_cam[:, prev_idx]
             curr_pose = curr_cam[:, 0]

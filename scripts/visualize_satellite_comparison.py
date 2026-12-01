@@ -32,6 +32,48 @@ def align_trajectory(source, target, fit_scale):
     return aligned, error, scale, rotation, offset
 
 
+def apply_first_rotation_alignment(points, alignment):
+    return alignment["scale"] * points @ alignment["rotation"].T + alignment["translation"]
+
+
+def align_trajectory_first_rotation_sim3(predicted_camera_poses, gt_camera_poses,
+                                          fit_yaw=True):
+    """Anchor the first camera rotation, then fit horizontal scale and optional yaw."""
+    predicted = np.asarray(predicted_camera_poses, dtype=np.float64)
+    target = np.asarray(gt_camera_poses, dtype=np.float64)
+    anchor = target[0, :3, :3] @ predicted[0, :3, :3].T
+    source_xy = ((predicted[:, :3, 3] - predicted[0, :3, 3]) @ anchor.T)[:, :2]
+    target_xy = (target[:, :3, 3] - target[0, :3, 3])[:, :2]
+    dot = np.sum(source_xy * target_xy)
+    cross = np.sum(source_xy[:, 0] * target_xy[:, 1] -
+                   source_xy[:, 1] * target_xy[:, 0])
+    denominator = np.sum(source_xy ** 2)
+    if denominator <= 1e-12:
+        yaw_delta, scale = 0.0, 1.0
+    elif fit_yaw:
+        yaw_delta = float(np.arctan2(cross, dot))
+        scale = float(max(np.hypot(dot, cross) / denominator, 1e-12))
+    else:
+        yaw_delta = 0.0
+        scale = float(max(dot / denominator, 1e-12))
+    cosine, sine = np.cos(yaw_delta), np.sin(yaw_delta)
+    yaw_rotation = np.array([[cosine, -sine, 0.0],
+                             [sine, cosine, 0.0],
+                             [0.0, 0.0, 1.0]])
+    rotation = yaw_rotation @ anchor
+    translation = target[0, :3, 3] - scale * rotation @ predicted[0, :3, 3]
+    alignment = {"scale": scale, "rotation": rotation,
+                 "translation": translation, "yaw_delta": yaw_delta}
+    aligned_poses = predicted.copy()
+    aligned_poses[:, :3, :3] = rotation @ predicted[:, :3, :3]
+    aligned_poses[:, :3, 3] = apply_first_rotation_alignment(
+        predicted[:, :3, 3], alignment)
+    alignment["aligned_poses"] = aligned_poses
+    alignment["xy_rmse"] = float(np.sqrt(np.mean(np.sum(
+        (aligned_poses[:, :2, 3] - target[:, :2, 3]) ** 2, axis=1))))
+    return alignment
+
+
 def reconstruct(prediction, sample, gt_poses, point_stride=2):
     poses = prediction["camera_poses"][0].float().cpu().numpy().astype(np.float64)
     points = prediction["local_points"][0].float().cpu().numpy()
@@ -57,20 +99,33 @@ def reconstruct(prediction, sample, gt_poses, point_stride=2):
     gt = gt_poses[:, :3, 3]
     sim3, sim3_rmse, scale, rotation, offset = align_trajectory(
         poses[:, :3, 3], gt, fit_scale=True)
+    anchored = align_trajectory_first_rotation_sim3(poses, gt_poses)
+    fixed = align_trajectory_first_rotation_sim3(poses, gt_poses, fit_yaw=False)
+    cloud_first_rotation_sim3 = apply_first_rotation_alignment(cloud, anchored)
+    cloud_first_rotation_fixed_scale = apply_first_rotation_alignment(cloud, fixed)
     first_camera_rotation = poses[0, :3, :3] @ gt_poses[0, :3, :3].T
     cloud_depth_aligned = (depth_scale * (cloud - poses[0, :3, 3]) @
                            first_camera_rotation + gt_poses[0, :3, 3])
     cloud = scale * cloud @ rotation + offset
     se3, se3_rmse, _, _, _ = align_trajectory(poses[:, :3, 3], gt, fit_scale=False)
     return {"cloud": cloud, "cloud_depth_aligned": cloud_depth_aligned,
+            "cloud_first_rotation_sim3": cloud_first_rotation_sim3,
+            "cloud_first_rotation_fixed_scale": cloud_first_rotation_fixed_scale,
             "colors": colors, "gt": gt,
             "sim3": sim3, "se3": se3,
+            "first_rotation_sim3": anchored["aligned_poses"][:, :3, 3],
+            "first_rotation_fixed_scale": fixed["aligned_poses"][:, :3, 3],
+            "first_rotation_sim3_xy_rmse": anchored["xy_rmse"],
+            "first_rotation_fixed_scale_xy_rmse": fixed["xy_rmse"],
+            "first_rotation_sim3_scale": anchored["scale"],
+            "first_rotation_fixed_scale_scale": fixed["scale"],
+            "first_rotation_sim3_yaw_delta_deg": np.degrees(anchored["yaw_delta"]),
             "sim3_rmse": sim3_rmse, "se3_rmse": se3_rmse,
             "sim3_scale": scale, "depth_scale": depth_scale}
 
 
 def predict(model_config, checkpoint_path, images, device, satellite=None,
-            crop_path=None, crop_box=None):
+            crop_path=None, crop_box=None, merge_mode="concat"):
     kwargs = yaml.safe_load(model_config.read_text())["model"]
     kwargs.pop("se3", None)
     if satellite is not None:
@@ -87,38 +142,42 @@ def predict(model_config, checkpoint_path, images, device, satellite=None,
     with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
         if satellite is None:
             output = model(images.to(device), window_size=6, overlap_size=2,
-                           num_iterations=1)
+                           num_iterations=1, se3=merge_mode == "se3")
         else:
             encoder = SatelliteEncoder(pretrained=True).to(device).eval()
             encoded = encoder.encode_path(crop_path, device, crop_box)
+            del encoder
+            torch.cuda.empty_cache()
             output = model(images.to(device),
                            satellite_features=encoded["features"],
                            satellite_coords=encoded["coords"],
                            satellite_grid_size=encoded["grid_size"],
-                           window_size=6, overlap_size=2, num_iterations=1)
+                           window_size=6, overlap_size=2, num_iterations=1,
+                           se3=merge_mode == "se3")
             output.pop("satellite_geometry", None)
-            del encoder
     del model
     torch.cuda.empty_cache()
     return output, checkpoint_step
 
 
 def draw(output, image, extent, satellite, baseline, year, point_stride,
-         checkpoint_step, frame_count, reference_style=False):
+         checkpoint_step, frame_count, reference_style=False, loger=None):
     output.parent.mkdir(parents=True, exist_ok=True)
-    figure, axes = plt.subplots(1, 2, figsize=(18, 8), sharex=True, sharey=True,
+    models = [(f"Satellite LoGeR · step {checkpoint_step}", satellite),
+              ("LoGeR*", baseline)]
+    if loger is not None:
+        models.append(("LoGeR", loger))
+    figure, axes = plt.subplots(1, len(models), figsize=(9 * len(models), 8),
+                                sharex=True, sharey=True,
                                 constrained_layout=True)
-    trajectories = np.concatenate((satellite["gt"], satellite["sim3"],
-                                   baseline["sim3"]))
+    trajectories = np.concatenate([satellite["gt"]] +
+                                  [result["sim3"] for _, result in models])
     x0 = min(extent[0], trajectories[:, 0].min())
     x1 = max(extent[1], trajectories[:, 0].max())
     y0 = min(extent[2], trajectories[:, 1].min())
     y1 = max(extent[3], trajectories[:, 1].max())
     padding = max(x1 - x0, y1 - y0) * 0.04
-    for axis, name, result in zip(axes,
-                                   (f"Satellite-guided LoGeR · step {checkpoint_step}",
-                                    "Original LoGeR"),
-                                   (satellite, baseline)):
+    for axis, (name, result) in zip(axes, models):
         axis.imshow(image, extent=extent, alpha=0.42, zorder=0)
         colors = np.clip((result["colors"] - 0.5) * 1.35 + 0.5, 0, 1)
         cloud = result["cloud_depth_aligned"] if reference_style else result["cloud"]
@@ -152,6 +211,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--satellite-checkpoint", type=Path, required=True)
     parser.add_argument("--baseline-checkpoint", type=Path, required=True)
+    parser.add_argument("--loger-checkpoint", type=Path)
+    parser.add_argument("--loger-config", type=Path,
+                        default=Path("ckpts/LoGeR/original_config.yaml"))
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--sequence", type=Path, required=True)
     parser.add_argument("--start-frame", type=int, required=True)
@@ -159,6 +221,7 @@ def main():
     parser.add_argument("--point-stride", type=int, default=2)
     parser.add_argument("--num-frames", type=int, default=24)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--merge-mode", choices=("concat", "se3"), default="concat")
     args = parser.parse_args()
     config = yaml.safe_load(args.config.read_text())
     dataset = MovingDroneDataset(
@@ -187,21 +250,32 @@ def main():
     images = sample["rgb"].unsqueeze(0)
     satellite_prediction, checkpoint_step = predict(
         Path(config["model_config"]), args.satellite_checkpoint, images, device,
-        satellite=True, crop_path=sample["satellite_dop_path"], crop_box=box)
+        satellite=True, crop_path=sample["satellite_dop_path"], crop_box=box,
+        merge_mode=args.merge_mode)
     satellite = reconstruct(satellite_prediction, sample, gt_poses, args.point_stride)
     del satellite_prediction
     baseline_prediction, _ = predict(Path(config["model_config"]),
-                                     args.baseline_checkpoint, images, device)
+                                     args.baseline_checkpoint, images, device,
+                                     merge_mode=args.merge_mode)
     baseline = reconstruct(baseline_prediction, sample, gt_poses, args.point_stride)
     del baseline_prediction
+    loger = None
+    if args.loger_checkpoint is not None:
+        loger_prediction, _ = predict(args.loger_config, args.loger_checkpoint,
+                                      images, device, merge_mode=args.merge_mode)
+        loger = reconstruct(loger_prediction, sample, gt_poses, args.point_stride)
+        del loger_prediction
     draw(args.output, image, extent, satellite, baseline,
          sample["satellite_dop_year"], args.point_stride, checkpoint_step,
-         len(ids))
+         len(ids), loger=loger)
     draw(args.output.with_name("reference_style.png"), image, extent,
          satellite, baseline, sample["satellite_dop_year"], args.point_stride,
-         checkpoint_step, len(ids), reference_style=True)
+         checkpoint_step, len(ids), reference_style=True, loger=loger)
     metrics = {
         "checkpoint_step": checkpoint_step,
+        "merge_mode": args.merge_mode,
+        "satellite_checkpoint": str(args.satellite_checkpoint),
+        "baseline_checkpoint": str(args.baseline_checkpoint),
         "sequence": str(args.sequence),
         "frame_ids": ids,
         "dop_year": sample["satellite_dop_year"],
@@ -219,6 +293,13 @@ def main():
         "original_loger_gt_depth_scale": baseline["depth_scale"],
         "alignment": "sim3_comparison uses one GT-camera-center Sim(3) fit over the full sequence per model for both track and cloud; reference_style uses the same Sim(3) track but independently GT-depth-scaled point cloud",
     }
+    if loger is not None:
+        metrics["loger_checkpoint"] = str(args.loger_checkpoint)
+        metrics["loger_sim3_ate_rmse_m"] = loger["sim3_rmse"]
+        metrics["loger_se3_ate_rmse_m"] = loger["se3_rmse"]
+        metrics["loger_sim3_scale"] = loger["sim3_scale"]
+        metrics["loger_gt_depth_scale"] = loger["depth_scale"]
+        metrics["loger_point_count"] = len(loger["cloud"])
     (args.output.parent / "metrics.json").write_text(json.dumps(metrics, indent=2))
     print(f"Saved {args.output}; points={len(satellite['cloud'])},"
           f"{len(baseline['cloud'])}; Sim(3) ATE={satellite['sim3_rmse']:.2f},"

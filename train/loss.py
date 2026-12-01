@@ -105,12 +105,52 @@ def global_pointmap_loss(predicted, predicted_poses, target, target_poses, valid
     return per_sample.mean()
 
 
+def uav_pointmap_normal_loss(predicted, target, valid, step=2,
+                             depth_edge_threshold=0.1, eps=1e-8):
+    """Supervise camera-local pointmap normals on GT-continuous triangles."""
+    predicted = predicted.float()
+    target = target.float()
+    pred_points = torch.where(torch.isfinite(predicted), predicted, 0)
+    gt_points = torch.where(torch.isfinite(target), target, 0)
+
+    def normals(points):
+        p0 = points[..., :-step, :-step, :]
+        py = points[..., step:, :-step, :]
+        px = points[..., :-step, step:, :]
+        cross = torch.cross(py - p0, px - p0, dim=-1)
+        magnitude = torch.linalg.vector_norm(cross, dim=-1)
+        return F.normalize(cross, dim=-1, eps=eps), magnitude
+
+    pred_normal, pred_mag = normals(pred_points)
+    gt_normal, gt_mag = normals(gt_points)
+    z0 = gt_points[..., :-step, :-step, 2]
+    zy = gt_points[..., step:, :-step, 2]
+    zx = gt_points[..., :-step, step:, 2]
+    mask = (valid[..., :-step, :-step] & valid[..., step:, :-step]
+            & valid[..., :-step, step:])
+    mask = (mask
+            & ((zy - z0).abs() / z0.abs().clamp_min(eps) < depth_edge_threshold)
+            & ((zx - z0).abs() / z0.abs().clamp_min(eps) < depth_edge_threshold)
+            & (gt_mag > eps) & (pred_mag > eps)
+            & torch.isfinite(predicted[..., :-step, :-step, :]).all(-1)
+            & torch.isfinite(predicted[..., step:, :-step, :]).all(-1)
+            & torch.isfinite(predicted[..., :-step, step:, :]).all(-1))
+    cosine = (pred_normal * gt_normal).sum(-1).clamp(-1.0, 1.0)
+    error = torch.where(mask, 1.0 - cosine, 0.0)
+    return error.sum() / mask.sum().clamp_min(1)
+
+
 class LoGeRLoss(torch.nn.Module):
-    def __init__(self, lambda_global=1.0, lambda_rotation=0.1, lambda_translation=10.0):
+    def __init__(self, lambda_global=1.0, lambda_rotation=0.1, lambda_translation=10.0,
+                 lambda_uav_normal=0.0, uav_normal_sample_step=2,
+                 uav_normal_depth_edge_threshold=0.1):
         super().__init__()
         self.lambda_global = lambda_global
         self.lambda_rotation = lambda_rotation
         self.lambda_translation = lambda_translation
+        self.lambda_uav_normal = lambda_uav_normal
+        self.uav_normal_sample_step = uav_normal_sample_step
+        self.uav_normal_depth_edge_threshold = uav_normal_depth_edge_threshold
 
     def forward(self, predictions, targets, satellite=None):
         predicted = predictions.get("raw_local_points", predictions["local_points"])
@@ -148,6 +188,11 @@ class LoGeRLoss(torch.nn.Module):
         pose, rotation, translation = relative_pose_loss(
             poses, gt_poses, scale, valid_frames, self.lambda_rotation, self.lambda_translation)
         global_loss = global_pointmap_loss(predicted, poses, target, gt_poses, valid, scale)
-        total = local + pose + self.lambda_global * global_loss
+        uav_normal = (uav_pointmap_normal_loss(
+            predicted, target, valid, self.uav_normal_sample_step,
+            self.uav_normal_depth_edge_threshold) if self.lambda_uav_normal > 0
+            else predicted.new_zeros(()))
+        total = local + pose + self.lambda_global * global_loss + self.lambda_uav_normal * uav_normal
         return {"total": total, "local": local, "pose": pose, "rotation": rotation,
-                "translation": translation, "global": global_loss, "sequence_scale": scale}
+                "translation": translation, "global": global_loss, "uav_normal": uav_normal,
+                "sequence_scale": scale}

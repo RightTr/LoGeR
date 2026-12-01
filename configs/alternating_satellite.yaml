@@ -12,7 +12,7 @@ sample_stride: 24
 train_sample_stride: 8
 window_size: 6
 overlap_size: 2
-steps: 10000
+steps: 5000
 validate_every: 100
 val_windows_per_sequence: 3
 learning_rate: 0.00001
@@ -21,7 +21,15 @@ weight_decay: 0.01
 lambda_global: 0.5
 lambda_rotation: 0.1
 lambda_translation: 10.0
+lambda_uav_normal: 0.0
+uav_normal_sample_step: 2
+uav_normal_depth_edge_threshold: 0.1
 satellite_geometry: true
+recurrent_rho: false
+satellite_injection_mode: original
+lambda_rho: 0.0
+lambda_metric: 0.0
+lambda_overlap_rho: 0.0
 lambda_satellite: 0.5
 lambda_satellite_normal: 0.1
 lambda_satellite_confidence: 0.05

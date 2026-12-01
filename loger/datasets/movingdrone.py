@@ -15,12 +15,14 @@ from .base import BaseSequenceDataset
 
 class MovingDroneDataset(BaseSequenceDataset):
     def __init__(self, sequence_paths, output="rgb", dop_year=None,
-                 satellite_crop_max_side=1036, **kwargs):
+                 satellite_crop_max_side=1036, satellite_crop_jitter_patches=0,
+                 **kwargs):
         if output not in ("rgb", "pose", "geometry", "training"):
             raise ValueError("output must be rgb, pose, geometry, or training")
         self.output = output
         self.dop_year = None if dop_year is None else str(dop_year)
         self.satellite_crop_max_side = int(satellite_crop_max_side)
+        self.satellite_crop_jitter_patches = int(satellite_crop_jitter_patches)
         self.scene_cache = {}
         self.paths = [Path(path) for path in sequence_paths]
         super().__init__(self.paths, **kwargs)
@@ -246,6 +248,13 @@ class MovingDroneDataset(BaseSequenceDataset):
         for middle, size, full in zip(center, sizes, (width, height)):
             origin = round((middle - size / 2) / 14) * 14
             origins.append(max(0, min(origin, full - size)))
+        if self.satellite_crop_jitter_patches:
+            offsets = torch.randint(-self.satellite_crop_jitter_patches,
+                                    self.satellite_crop_jitter_patches + 1,
+                                    (2,)).tolist()
+            origins = [max(0, min(origin + offset * 14, full - size))
+                       for origin, offset, full, size in
+                       zip(origins, offsets, (width, height), sizes)]
         left, top = origins
         crop_box = torch.tensor((left, top, left + sizes[0], top + sizes[1]),
                                 dtype=torch.long)
