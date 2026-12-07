@@ -22,10 +22,11 @@ distributed:
   per_gpu_batch_size: 1
   num_workers: 0
   find_unused_parameters: true
-steps: 3000
+steps: 10000
 learning_rate: 0.0001
 weight_decay: 0.01
 grad_clip: 1.0
+log_every: 10
 precision: bf16
 lambda_global: 0.5
 lambda_rotation: 0.1
@@ -34,4 +35,4 @@ validate_every: 100
 val_steps: 24
 validation_rank0_only: true
 save_every: 100
-output: runs/sgga_r2la_ddp_3000
+output: runs/sgga_r2la_ddp_10000

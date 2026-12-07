@@ -19,6 +19,7 @@ import yaml
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from torch.utils.tensorboard import SummaryWriter
+from tqdm.auto import tqdm
 
 from loger.datasets import MovingDroneDataset
 from loger.models.satellite_encoder import SatelliteEncoder
@@ -94,6 +95,22 @@ def save_checkpoint(path, model, optimizer, step, best, val, config, states, epo
     tmp = path.with_suffix('.pt.tmp')
     torch.save(state, tmp)
     os.replace(tmp, path)
+
+
+def write_log(output, record):
+    with (output / 'train.log').open('a', encoding='utf-8') as handle:
+        handle.write(json.dumps(record) + '\n')
+
+
+def write_validation(output, writer, step, values, windows):
+    record = {'split': 'validation', 'step': step, 'windows': windows, **values}
+    write_log(output, record)
+    directory = output / 'val'
+    directory.mkdir(exist_ok=True)
+    (directory / f'step_{step:06d}.json').write_text(
+        json.dumps({'step': step, 'windows': windows, 'results': values}, indent=2) + '\n')
+    for key, value in values.items():
+        writer.add_scalar(f'val/{key}', value, step)
 
 
 def train(config, resume=None):
@@ -174,6 +191,8 @@ def train(config, resume=None):
     if not state and rank == 0:
         initial_val = evaluate(model, val_loader, cache, device, config, criterion, int(config['val_steps']))
         best = float(initial_val['total'])
+        val_windows = min(len(val_loader), int(config['val_steps'])) if int(config['val_steps']) > 0 else len(val_loader)
+        write_validation(output, writer, 0, initial_val, val_windows)
         print(f"{config['variant']}: {len(split['train'])} train / {len(split['val'])} val, initial={initial_val}", flush=True)
     dist.barrier()
     sampler.set_epoch(epoch)
@@ -189,8 +208,11 @@ def train(config, resume=None):
         if rank == 0:
             save_checkpoint(output / 'best.pt', model, optimizer, 0, best, initial_val, config, states, epoch, offset)
     started = time.monotonic()
+    last_log_time, last_log_step = started, start
     last_val = state.get('val') if state else initial_val
-    for step in range(start + 1, int(config['steps']) + 1):
+    progress = tqdm(range(start + 1, int(config['steps']) + 1), initial=start,
+                    total=int(config['steps']), desc='Training', unit='step', disable=rank != 0)
+    for step in progress:
         if offset == len(loader):
             epoch += 1
             offset = 0
@@ -205,13 +227,27 @@ def train(config, resume=None):
         losses['total'].backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(parameters, float(config['grad_clip']))
         optimizer.step()
-        if step % 10 == 0 or step == 1:
+        validate = step % int(config['validate_every']) == 0 or step == int(config['steps'])
+        if step % int(config['log_every']) == 0 or step == 1 or validate:
             values = torch.stack([losses[key].detach().float() for key in ('total', 'local', 'pose', 'global')])
             dist.all_reduce(values)
             values /= world_size
             peaks = [None] * world_size
             dist.all_gather_object(peaks, torch.cuda.max_memory_allocated(device) / 1024**3)
             if rank == 0:
+                now = time.monotonic()
+                throughput = (step - last_log_step) * world_size / (now - last_log_time)
+                last_log_time, last_log_step = now, step
+                sgga_gates = model.sgga.sgga_gates.detach().float().cpu().tolist()
+                r2la_gates = model.r2la.region_residual_scale.detach().float().cpu().tolist()
+                log = {'split': 'train', 'step': step,
+                       **{key: float(value) for key, value in zip(('total', 'local', 'pose', 'global'), values)},
+                       'grad_norm': float(grad_norm), 'lr': float(optimizer.param_groups[0]['lr']),
+                       'frames': int(config['window_size']), 'world_size': world_size,
+                       'windows_per_second': throughput, 'gpu_peak_bytes': [int(peak * 1024**3) for peak in peaks],
+                       'sgga_gates': sgga_gates, 'r2la_gates': r2la_gates}
+                write_log(output, log)
+                progress.set_postfix(loss=f"{log['total']:.4f}", windows_s=f'{throughput:.2f}')
                 for key, value in zip(('total', 'local', 'pose', 'global'), values):
                     writer.add_scalar(f'train/{key}', value, step)
                 writer.add_scalar('train/grad_norm', grad_norm, step)
@@ -221,18 +257,18 @@ def train(config, resume=None):
                     writer.add_scalar(f'train/r2la_gate_{index}', gate.detach(), step)
                 for index, peak in enumerate(peaks):
                     writer.add_scalar(f'train/gpu_{index}_peak_gb', peak, step)
-                writer.add_scalar('train/windows_per_second', (step - start) * world_size / (time.monotonic() - started), step)
-        validate = step % int(config['validate_every']) == 0 or step == int(config['steps'])
+                writer.add_scalar('train/windows_per_second', throughput, step)
         save = step % int(config['save_every']) == 0 or validate or step == int(config['steps'])
         improved = False
         if validate:
             if rank == 0:
                 last_val = evaluate(model, val_loader, cache, device, config, criterion, int(config['val_steps']))
-                for key, value in last_val.items():
-                    writer.add_scalar(f'val/{key}', value, step)
+                val_windows = min(len(val_loader), int(config['val_steps'])) if int(config['val_steps']) > 0 else len(val_loader)
+                write_validation(output, writer, step, last_val, val_windows)
                 improved = last_val['total'] < best
                 best = min(best, last_val['total'])
-                print(f"step={step}/{config['steps']} val={last_val['total']:.5f}", flush=True)
+                tqdm.write(f"step={step}/{config['steps']} train={log['total']:.5f} val={last_val['total']:.5f} "
+                           f"local={last_val['local']:.5f} pose={last_val['pose']:.5f} global={last_val['global']:.5f}")
             dist.barrier()
         if save:
             states = [None] * world_size
