@@ -1,0 +1,37 @@
+variant: SGGA_R2LA_DDP
+model_config: ckpts/LoGeR_star/original_config.yaml
+loger_checkpoint: ckpts/LoGeR_star/latest.pt
+sgga_enabled: true
+r2la_enabled: true
+train_only_r2la: false
+turn_off_ttt: false
+turn_off_swa: false
+decoder_gradient_checkpointing: true
+ttt_gradient_checkpointing: false
+split_file: configs/MovingDrone_Tiles/terra3r_split.json
+seed: 42
+image_size: [252, 448]
+window_size: 6
+overlap_size: 2
+sample_stride: 10
+frame_step: 1
+tile_batch_size: 4
+satellite_cache_dir: runs/cache/sgga_regionvit
+distributed:
+  backend: nccl
+  per_gpu_batch_size: 1
+  num_workers: 0
+  find_unused_parameters: true
+steps: 3000
+learning_rate: 0.0001
+weight_decay: 0.01
+grad_clip: 1.0
+precision: bf16
+lambda_global: 0.5
+lambda_rotation: 0.1
+lambda_translation: 10.0
+validate_every: 100
+val_steps: 24
+validation_rank0_only: true
+save_every: 100
+output: runs/sgga_r2la_ddp_3000
