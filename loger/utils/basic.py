@@ -21,14 +21,10 @@ def load_images_as_tensor(path='data/truck', interval=1, PIXEL_LIMIT=255000, Tar
         filenames = sorted([x for x in os.listdir(path) if x.lower().endswith(('.png', '.jpg', '.jpeg'))])
         for i in range(0, len(filenames), interval):
             img_path = osp.join(path, filenames[i])
-            try:
-                sources.append(Image.open(img_path).convert('RGB'))
-            except Exception as e:
-                print(f"Could not load image {filenames[i]}: {e}")
+            sources.append(Image.open(img_path).convert('RGB'))
     elif path.lower().endswith('.mp4'):
         print(f"Loading frames from video: {path}")
         cap = cv2.VideoCapture(path)
-        if not cap.isOpened(): raise IOError(f"Cannot open video file: {path}")
         frame_idx = 0
         while True:
             ret, frame = cap.read()
@@ -69,14 +65,10 @@ def load_images_as_tensor(path='data/truck', interval=1, PIXEL_LIMIT=255000, Tar
     to_tensor_transform = transforms.ToTensor()
     
     for img_pil in sources:
-        try:
-            # Resize to the uniform target size
-            resized_img = img_pil.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
-            # Convert to tensor
-            img_tensor = to_tensor_transform(resized_img)
-            tensor_list.append(img_tensor)
-        except Exception as e:
-            print(f"Error processing an image: {e}")
+        resized_img = img_pil.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
+        # Convert to tensor
+        img_tensor = to_tensor_transform(resized_img)
+        tensor_list.append(img_tensor)
 
     if not tensor_list:
         print("No images were successfully processed.")
@@ -254,16 +246,11 @@ def load_multimodal_data(path="data/truck", conditions=None, interval=1, PIXEL_L
         filenames = sorted([x for x in os.listdir(path) if x.lower().endswith((".png", ".jpg", ".jpeg"))])
         for i in range(0, len(filenames), interval):
             img_path = osp.join(path, filenames[i])
-            try:
-                sources.append(Image.open(img_path).convert("RGB"))
-            except Exception as e:
-                print(f"Could not load image {filenames[i]}: {e}")
+            sources.append(Image.open(img_path).convert("RGB"))
     elif path.lower().endswith(".mp4"):
         if verbose:
             print(f"Loading frames from video: {path}")
         cap = cv2.VideoCapture(path)
-        if not cap.isOpened():
-            raise OSError(f"Cannot open video file: {path}")
         frame_idx = 0
         while True:
             ret, frame = cap.read()
@@ -306,14 +293,10 @@ def load_multimodal_data(path="data/truck", conditions=None, interval=1, PIXEL_L
     to_tensor_transform = transforms.ToTensor()
 
     for img_pil in sources:
-        try:
-            # Resize to the uniform target size
-            resized_img = img_pil.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
-            # Convert to tensor
-            img_tensor = to_tensor_transform(resized_img)
-            tensor_list.append(img_tensor)
-        except Exception as e:
-            print(f"Error processing an image: {e}")
+        resized_img = img_pil.resize((TARGET_W, TARGET_H), Image.Resampling.LANCZOS)
+        # Convert to tensor
+        img_tensor = to_tensor_transform(resized_img)
+        tensor_list.append(img_tensor)
 
     if not tensor_list:
         print("No images were successfully processed.")

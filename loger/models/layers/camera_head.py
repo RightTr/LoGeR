@@ -148,13 +148,7 @@ class CameraHead(nn.Module):
 
         # 2. 使用 torch.linalg.svd 替换 torch.svd
         # A = U S Vh (其中 Vh = V^T)
-        try:
-            u, s, vh = torch.linalg.svd(m_transpose)
-        except torch.linalg.LinAlgError as e:
-            # SVD 失败的罕见情况 (例如，如果输入是全零或NaN)
-            print(f"SVD failed: {e}. Returning identity.")
-            # 返回一个 batch 的单位矩阵
-            return torch.eye(3, device=m.device, dtype=m.dtype).unsqueeze(0).expand(B, 3, 3)
+        u, s, vh = torch.linalg.svd(m_transpose)
 
         # 3. 计算 R = U @ Vh (这是正交矩阵，但可能 det(R) = -1)
         R_ortho = u @ vh

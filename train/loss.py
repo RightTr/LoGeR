@@ -1,7 +1,10 @@
-"""LoGeR geometry losses."""
+"""Canonical geometry and geographic supervision, plus native LoGeR monitoring."""
 
+import math
 import torch
 import torch.nn.functional as F
+from loger.datasets.georeferencing import transform_xy
+from loger.models.layers.sah import canonicalize_geometry
 
 
 def depth_to_pointmap(depth, intrinsics):
@@ -132,3 +135,143 @@ class LoGeRLoss(torch.nn.Module):
         total = local + pose + self.lambda_global * global_loss
         return {"total": total, "local": local, "pose": pose, "rotation": rotation,
                 "translation": translation, "global": global_loss, "sequence_scale": scale}
+
+
+class SatelliteGeographicLoss(torch.nn.Module):
+    def __init__(self, lambda_camera=1., lambda_point=1., lambda_point_3d=1.):
+        super().__init__()
+        self.lambda_camera = lambda_camera
+        self.lambda_point = lambda_point
+        self.lambda_point_3d = lambda_point_3d
+
+    def forward(self, prediction, target):
+        losses, camera_errors, point_errors, point_3d_errors = [], [], [], []
+        device = prediction['satellite_windows'][0]['phi'].device
+        required = ('absolute_poses', 'depth', 'K', 'world_to_dop')
+        t = {key: target[key].to(device).float() for key in required}
+        matrix = t['world_to_dop']
+        inverse = torch.linalg.inv(matrix)
+        # Terra3R uses a fixed pixel unit, independent of source image dimensions.
+        norm = 512.
+        # Square-area-equivalent GSD: equals the ordinary GSD for square DOP pixels.
+        height_gsd = torch.linalg.det(inverse[:, :2, :2]).abs().sqrt()
+        valid_mask = target['valid_mask'].to(device) if 'valid_mask' in target else None
+        crop_mask = target.get('mask_outside_dop')
+        crop_hw = target['dop_size_hw'].to(device) if crop_mask is not None and bool(crop_mask.any()) else None
+        for window in prediction['satellite_windows']:
+            start, end = window['start'], window['end']
+            poses = t['absolute_poses'][:, start:end]
+            camera_gt = transform_xy(poses[..., :2, 3], matrix)
+            camera = window['camera_xy'].float()
+            camera_valid = torch.ones(camera.shape[:-1], device=device, dtype=torch.bool)
+            if crop_hw is not None:
+                wh = crop_hw.flip(-1)[:, None]
+                inside = ((camera_gt >= 0) & (camera_gt < wh)).all(-1)
+                camera_valid &= inside | ~crop_mask.to(device).reshape(-1, 1)
+            camera_loss = F.smooth_l1_loss(camera[camera_valid] / norm, camera_gt[camera_valid] / norm, beta=.01)
+            local, valid = depth_to_pointmap(t['depth'][:, start:end], t['K'][:, start:end])
+            if valid_mask is not None:
+                valid = valid & valid_mask[:, start:end]
+            world = torch.einsum('bnij,bnhwj->bnhwi', poses[..., :3, :3], local) + poses[:, :, None, None, :3, 3]
+            point_gt = transform_xy(world[..., :2], matrix)
+            if crop_hw is not None:
+                wh = crop_hw.flip(-1)[:, None, None, None]
+                inside = ((point_gt >= 0) & (point_gt < wh)).all(-1)
+                valid &= inside | ~crop_mask.to(device).reshape(-1, 1, 1, 1)
+            height_gt_m = world[..., 2] - t['absolute_poses'][:, :1, None, None, 2, 3]
+            height_gt_px = height_gt_m / height_gsd[:, None, None, None]
+            point_gt_xyz = torch.cat((point_gt, height_gt_px[..., None]), -1)
+            point_xyz = window['point_xyz'].float()
+            point = point_xyz[..., :2]
+            valid = valid & torch.isfinite(point_gt_xyz).all(-1) & torch.isfinite(point_xyz).all(-1)
+            point_loss = F.smooth_l1_loss(point[valid] / norm, point_gt[valid] / norm, beta=.01)
+            point_3d_loss = F.smooth_l1_loss(point_xyz[valid] / norm, point_gt_xyz[valid] / norm, beta=.01)
+            losses.append(torch.stack((camera_loss, point_loss, point_3d_loss)))
+            # Metric errors use georeferencing directly; there is no fitted SE3/Sim3.
+            camera_errors.append((transform_xy(camera, inverse) - poses[..., :2, 3]).norm(dim=-1)[camera_valid])
+            point_delta = transform_xy(point, inverse) - world[..., :2]
+            height_delta = point_xyz[..., 2] * height_gsd[:, None, None, None] - height_gt_m
+            point_errors.append(point_delta.norm(dim=-1)[valid])
+            xyz_delta = torch.cat((point_delta, height_delta[..., None]), -1)
+            point_3d_errors.append(xyz_delta.norm(dim=-1)[valid])
+        camera_loss, point_loss, point_3d_loss = torch.stack(losses).mean(0)
+        camera_errors = torch.cat(camera_errors)
+        point_errors = torch.cat(point_errors)
+        point_3d_errors = torch.cat(point_3d_errors)
+        total = (self.lambda_camera * camera_loss + self.lambda_point * point_loss
+                 + self.lambda_point_3d * point_3d_loss)
+        return dict(total=total, camera_xy=camera_loss, point_xy=point_loss, point_3d=point_3d_loss,
+                    camera_xy_rmse_m=camera_errors.square().mean().sqrt().detach(),
+                    point_xy_rmse_m=point_errors.square().mean().sqrt().detach(),
+                    point_3d_rmse_m=point_3d_errors.square().mean().sqrt().detach(),
+                    camera_count=camera_errors.new_tensor(camera_errors.numel()),
+                    point_count=point_errors.new_tensor(point_errors.numel()))
+
+
+def log_norm(points):
+    length = points.norm(dim=-1, keepdim=True)
+    return F.normalize(points, dim=-1) * torch.log1p(length)
+
+
+def canonical_point_error(predicted, target, valid):
+    """Terra3R log-norm distance, trimming the largest 5% per view."""
+    errors = (log_norm(predicted) - log_norm(target)).norm(dim=-1)
+    selected = [view[mask] for sample, masks in zip(errors, valid) for view, mask in zip(sample, masks)]
+    kept = [view.topk(math.ceil(.95 * view.numel()), largest=False).values for view in selected]
+    return torch.cat(kept).mean()
+
+
+class CanonicalGeometryLoss(torch.nn.Module):
+    def forward(self, prediction, target):
+        device = prediction['satellite_windows'][0]['phi'].device
+        targets = {key: target[key].to(device).float() for key in ('depth', 'K', 'poses')}
+        first_pose = targets['poses'][:, :1]
+        first_local, first_valid = depth_to_pointmap(targets['depth'][:, :1], targets['K'][:, :1])
+        first_valid &= target['valid_mask'][:, :1].to(device)
+        first_world = torch.einsum('bnij,bnhwj->bnhwi', first_pose[..., :3, :3], first_local) + first_pose[:, :, None, None, :3, 3]
+        gt_reference = canonicalize_geometry(first_world, first_pose, valid_mask=first_valid)
+        terms = []
+        for window in prediction['satellite_windows']:
+            start, end = window['start'], window['end']
+            depth = targets['depth'][:, start:end]
+            gt_pose = targets['poses'][:, start:end]
+            local, valid = depth_to_pointmap(depth, targets['K'][:, start:end])
+            valid &= target['valid_mask'][:, start:end].to(device)
+            gt_world = torch.einsum('bnij,bnhwj->bnhwi', gt_pose[..., :3, :3], local) + gt_pose[:, :, None, None, :3, 3]
+            gt = canonicalize_geometry(gt_world, gt_pose, reference=gt_reference)
+            pred_pose = window['camera_poses'].float()
+            pred_rotation, gt_rotation = window['canonical_rotation'], gt_reference['rotation']
+            pred_points = torch.einsum('bnhwi,bij->bnhwj', window['canonical_points'], pred_rotation)
+            gt_points = torch.einsum('bnhwi,bij->bnhwj', gt['points'], gt_rotation)
+            point = canonical_point_error(pred_points, gt_points, valid)
+            pred_cameras = window['canonical_cameras'] @ pred_rotation
+            gt_cameras = gt['cameras'] @ gt_rotation
+            camera = (log_norm(pred_cameras) - log_norm(gt_cameras)).norm(dim=-1).mean()
+            pred_depth = window['local_points'][..., 2].float()
+            # Index before log: zero/invalid GT depth pixels are excluded by the target mask.
+            depth_loss = ((pred_depth / window['canonical_scale'][:, None, None, None])[valid].log() -
+                          (depth / gt['scale'][:, None, None, None])[valid].log()).abs().mean()
+            indices = torch.triu_indices(end - start, end - start, offset=1, device=device)
+            first, second = indices
+            pred_relative = pred_pose[:, first, :3, :3].transpose(-1, -2) @ pred_pose[:, second, :3, :3]
+            gt_relative = gt_pose[:, first, :3, :3].transpose(-1, -2) @ gt_pose[:, second, :3, :3]
+            rotation = rotation_geodesic(pred_relative, gt_relative).mean()
+            terms.append(torch.stack((point, camera, depth_loss, rotation)))
+        point, camera, depth_loss, rotation = torch.stack(terms).mean(0)
+        total = point + camera + depth_loss + rotation
+        return dict(geometry_total=total, canonical_point=point, canonical_camera=camera,
+                    canonical_depth=depth_loss, relative_rotation=rotation)
+
+
+class JointLoss(torch.nn.Module):
+    def __init__(self, lambda_camera=1., lambda_point=1., lambda_point_3d=1., lambda_geometry=1., lambda_alignment=.2):
+        super().__init__()
+        self.alignment = SatelliteGeographicLoss(lambda_camera, lambda_point, lambda_point_3d)
+        self.geometry = CanonicalGeometryLoss()
+        self.lambda_geometry, self.lambda_alignment = lambda_geometry, lambda_alignment
+
+    def forward(self, prediction, target):
+        alignment = self.alignment(prediction, target)
+        geometry = self.geometry(prediction, target)
+        total = self.lambda_geometry * geometry['geometry_total'] + self.lambda_alignment * alignment['total']
+        return {**alignment, **geometry, 'alignment_total': alignment['total'], 'total': total}

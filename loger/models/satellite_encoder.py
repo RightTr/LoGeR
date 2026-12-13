@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -54,6 +55,14 @@ class SatelliteEncoder(nn.Module):
         with Image.open(path) as source:
             rgb = np.asarray(source.convert("RGB"), dtype=np.uint8).copy()
         image = torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255)
+        return self.encode_image(image, device)
+
+    @torch.no_grad()
+    def encode_image(self, image: Tensor, device: torch.device | str) -> Tensor:
+        """Encode a prepared RGB crop [3,H,W] in its own pixel coordinate frame."""
+        device = torch.device(device)
+        image = image.detach().float()
+        source_height, source_width = image.shape[-2:]
         _, height, width = image.shape
         tile = self.tile_size
         if height < tile or width < tile:
@@ -63,22 +72,23 @@ class SatelliteEncoder(nn.Module):
 
         origins = [(y, x) for y in self._starts(height, tile, self.tile_stride)
                    for x in self._starts(width, tile, self.tile_stride)]
-        crops = torch.stack([image[:, y:y + tile, x:x + tile] for y, x in origins])
         feature_sum = torch.zeros(1, self.embed_dim, self.output_grid, self.output_grid,
                                   device=device, dtype=torch.float32)
         weight_sum = torch.zeros(1, 1, self.output_grid, self.output_grid,
                                  device=device, dtype=torch.float32)
 
         global_x = (torch.arange(self.output_grid, device=device, dtype=torch.float32) + 0.5) * (
-            width / self.output_grid)
+            source_width / self.output_grid)
         global_y = (torch.arange(self.output_grid, device=device, dtype=torch.float32) + 0.5) * (
-            height / self.output_grid)
+            source_height / self.output_grid)
         for start in range(0, len(origins), self.tile_batch_size):
-            crop_batch = crops[start:start + self.tile_batch_size].to(device, non_blocking=True)
+            batch_origins = origins[start:start + self.tile_batch_size]
+            crop_batch = torch.stack([image[:, y:y + tile, x:x + tile] for y, x in batch_origins])
+            crop_batch = crop_batch.to(device, non_blocking=True)
             crop_batch = (crop_batch - self.image_mean) / self.image_std
             encoded = self.backbone(crop_batch, is_training=True)["x_norm_patchtokens"]
             maps = encoded.transpose(1, 2).reshape(-1, self.embed_dim, 37, 37).float()
-            for offset, (y0, x0) in enumerate(origins[start:start + len(maps)]):
+            for offset, (y0, x0) in enumerate(batch_origins):
                 x_mask = (global_x >= x0) & (global_x < x0 + tile)
                 y_mask = (global_y >= y0) & (global_y < y0 + tile)
                 xs = torch.where(x_mask)[0]
@@ -99,3 +109,40 @@ class SatelliteEncoder(nn.Module):
                 weight_sum[:, :, ys[:, None], xs[None, :]] += blend
 
         return feature_sum / weight_sum.clamp_min(1e-6)
+
+
+def satellite_position_encoding(size_hw, grid, frequencies):
+    """Terra3R Fourier PE at pooled-bin pixel centers in the source DOP.
+
+    Channels: sin(x), cos(x), sin(y), cos(y), with eight powers-of-two bands.
+    """
+    hw = torch.as_tensor(size_hw, device=frequencies.device, dtype=torch.float32).reshape(-1, 2)
+    centers = torch.arange(grid, device=hw.device, dtype=torch.float32) + .5
+    normalized = (centers[None, :, None] * hw[:, None, :] / grid - .5) / (hw[:, None, :] - 1)
+    y, x = normalized.unbind(-1)
+    yy = y[:, :, None].expand(-1, -1, grid)
+    xx = x[:, None, :].expand(-1, grid, -1)
+    xy = torch.stack((xx, yy), -1).reshape(-1, grid * grid, 2)
+    angles = 2 * math.pi * xy[..., None] * frequencies.float()
+    x_angles, y_angles = angles.unbind(-2)
+    return torch.cat((x_angles.sin(), x_angles.cos(), y_angles.sin(), y_angles.cos()), -1)
+
+
+class SatelliteTokenEmbedding(nn.Module):
+    """Trainable Terra3R-style PE and projection, separate from the frozen backbone."""
+    def __init__(self, in_dim=384, dim=1024, grid=16):
+        super().__init__()
+        self.in_dim, self.grid = in_dim, grid
+        self.position_projection = nn.Linear(32, in_dim)
+        nn.init.normal_(self.position_projection.weight, std=.001)
+        nn.init.zeros_(self.position_projection.bias)
+        self.projection = nn.Linear(in_dim, dim)
+        self.view_token = nn.Parameter(torch.zeros(dim))
+        self.register_buffer('frequencies', 2. ** torch.arange(8), persistent=False)
+
+    def forward(self, features, dop_size_hw):
+        pooled = F.adaptive_avg_pool2d(features, self.grid).flatten(2).transpose(1, 2)
+        fourier = satellite_position_encoding(dop_size_hw, self.grid, self.frequencies)
+        position = self.position_projection(fourier.to(self.position_projection.weight.dtype))
+        spatial = self.projection(pooled + position.to(pooled.dtype))
+        return torch.cat((self.view_token.view(1, 1, -1).expand(features.shape[0], -1, -1), spatial), 1)

@@ -24,8 +24,6 @@ from loger.utils.visual_util import segment_sky, download_file_from_url
 
 def apply_ema(data: np.ndarray, alpha: float) -> np.ndarray:
     """Apply exponential moving average smoothing over time."""
-    if not (0 < alpha <= 1.0):
-        raise ValueError("EMA alpha must be between 0 and 1")
     if data.ndim == 1:
         data = data[:, None]
     smoothed_data = np.zeros_like(data)
@@ -68,12 +66,6 @@ def setup_camera_follow(
         return float(np.clip(value, 1e-4, 1.0))
 
     if camera_positions is not None:
-        if camera_wxyz is None:
-            raise ValueError("camera_wxyz must be provided when camera_positions is given.")
-        if len(camera_positions) != len(smoothed_target_positions) or len(camera_wxyz) != len(smoothed_target_positions):
-            raise ValueError("camera_positions/camera_wxyz and target_positions must have the same length.")
-        if camera_forward is not None and len(camera_forward) != len(smoothed_target_positions):
-            raise ValueError("camera_forward and target_positions must have the same length.")
         # Apply EMA to explicit camera trajectory so lag mode still looks smooth.
         smoothed_camera_positions = camera_positions.copy()
         smoothed_camera_forward = None
@@ -719,17 +711,9 @@ def apply_sky_segmentation(
     onnx_path = "skyseg.onnx"
     if not os.path.exists(onnx_path):
         print("Downloading skyseg.onnx...")
-        try:
-            download_file_from_url("https://huggingface.co/JianyuanWang/skyseg/resolve/main/skyseg.onnx", onnx_path)
-        except Exception as e:
-            print(f"Failed to download skyseg.onnx: {e}. Sky segmentation will be skipped.")
-            return np.ones_like(data_to_mask) if is_conf_scores else data_to_mask
+        download_file_from_url("https://huggingface.co/JianyuanWang/skyseg/resolve/main/skyseg.onnx", onnx_path)
 
-    try:
-        skyseg_session = onnxruntime.InferenceSession(onnx_path)
-    except Exception as e:
-        print(f"Error loading ONNX model: {e}. Sky segmentation will be skipped.")
-        return np.ones_like(data_to_mask) if is_conf_scores else data_to_mask
+    skyseg_session = onnxruntime.InferenceSession(onnx_path)
         
     try:
         from natsort import natsorted

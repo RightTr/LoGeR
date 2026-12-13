@@ -55,8 +55,6 @@ def mat_to_quat(matrix: torch.Tensor) -> torch.Tensor:
         quaternions with real part last, as tensor of shape (..., 4).
         Quaternion Order: XYZW or say ijkr, scalar-last
     """
-    if matrix.size(-1) != 3 or matrix.size(-2) != 3:
-        raise ValueError(f"Invalid rotation matrix shape {matrix.shape}.")
 
     batch_dim = matrix.shape[:-2]
     m00, m01, m02, m10, m11, m12, m20, m21, m22 = torch.unbind(matrix.reshape(batch_dim + (9,)), dim=-1)

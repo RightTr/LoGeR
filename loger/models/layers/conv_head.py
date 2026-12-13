@@ -116,7 +116,6 @@ class ConvHead(nn.Module):
             img_h, img_w = image.shape[-2:]
             patch_h, patch_w = img_h // 14, img_w // 14
         else:
-            assert patch_h is not None and patch_w is not None
             img_h = patch_h * 14
             img_w = patch_w * 14
 

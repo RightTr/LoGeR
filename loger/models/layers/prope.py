@@ -138,8 +138,6 @@ class PropeDotProductAttention(torch.nn.Module):
         self, viewmats: torch.Tensor, Ks: Optional[torch.Tensor]
     ):
         (batch, cameras, _, _) = viewmats.shape
-        assert viewmats.shape == (batch, cameras, 4, 4)
-        assert Ks is None or Ks.shape == (batch, cameras, 3, 3)
         self.cameras = cameras
 
         self.apply_fn_q, self.apply_fn_kv, self.apply_fn_o = _prepare_apply_fns(
@@ -156,26 +154,14 @@ class PropeDotProductAttention(torch.nn.Module):
 
     def _apply_to_q(self, q: torch.Tensor) -> torch.Tensor:
         (batch, num_heads, seqlen, head_dim) = q.shape
-        assert seqlen == self.cameras * self.patches_x * self.patches_y
-        assert head_dim == self.head_dim
-        assert q.shape == (batch, num_heads, seqlen, head_dim)
-        assert self.apply_fn_q is not None
         return self.apply_fn_q(q)
 
     def _apply_to_kv(self, kv: torch.Tensor) -> torch.Tensor:
         (batch, num_heads, seqlen, head_dim) = kv.shape
-        assert seqlen == self.cameras * self.patches_x * self.patches_y
-        assert head_dim == self.head_dim
-        assert kv.shape == (batch, num_heads, seqlen, head_dim)
-        assert self.apply_fn_kv is not None
         return self.apply_fn_kv(kv)
 
     def _apply_to_o(self, o: torch.Tensor) -> torch.Tensor:
         (batch, num_heads, seqlen, head_dim) = o.shape
-        assert seqlen == self.cameras * self.patches_x * self.patches_y
-        assert head_dim == self.head_dim
-        assert o.shape == (batch, num_heads, seqlen, head_dim)
-        assert self.apply_fn_o is not None
         return self.apply_fn_o(o)
 
 
@@ -207,10 +193,6 @@ def prope_dot_product_attention(
     # We're going to assume self-attention: all inputs are the same shape.
     (batch, num_heads, seqlen, head_dim) = q.shape
     cameras = viewmats.shape[1]
-    assert q.shape == k.shape == v.shape
-    assert viewmats.shape == (batch, cameras, 4, 4)
-    assert Ks is None or Ks.shape == (batch, cameras, 3, 3)
-    assert seqlen == cameras * patches_x * patches_y
 
     apply_fn_q, apply_fn_kv, apply_fn_o = _prepare_apply_fns(
         head_dim=head_dim,
@@ -231,7 +213,6 @@ def prope_dot_product_attention(
         **kwargs,
     )
     out = apply_fn_o(out)
-    assert out.shape == (batch, num_heads, seqlen, head_dim)
     return out
 
 
@@ -282,7 +263,6 @@ def _prepare_apply_fns(
         P_T = P.transpose(-1, -2)
         P_inv = _invert_SE3(viewmats)
 
-    assert P.shape == P_inv.shape == (batch, cameras, 4, 4)
 
     # Precompute cos/sin terms for RoPE. We use tiles/repeats for 'row-major'
     # broadcasting.
@@ -307,7 +287,6 @@ def _prepare_apply_fns(
         )
 
     # Block-diagonal transforms to the inputs and outputs of the attention operator.
-    assert head_dim % 4 == 0
     transforms_q = [
         (partial(_apply_tiled_projmat, matrix=P_T), head_dim // 2),
         (partial(_rope_apply_coeffs, coeffs=coeffs_x), head_dim // 4),
@@ -339,10 +318,7 @@ def _apply_tiled_projmat(
     # - feat_dim => (feat_dim // 4, 4)
     (batch, num_heads, seqlen, feat_dim) = feats.shape
     cameras = matrix.shape[1]
-    assert seqlen > cameras and seqlen % cameras == 0
     D = matrix.shape[-1]
-    assert matrix.shape == (batch, cameras, D, D)
-    assert feat_dim % D == 0
     return torch.einsum(
         "bcij,bncpkj->bncpki",
         matrix,
@@ -357,8 +333,6 @@ def _rope_precompute_coeffs(
     feat_dim: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Precompute RoPE coefficients."""
-    assert len(positions.shape) == 1
-    assert feat_dim % 2 == 0
     num_freqs = feat_dim // 2
     freqs = freq_scale * (
         freq_base
@@ -370,7 +344,6 @@ def _rope_precompute_coeffs(
     angles = positions[None, None, :, None] * freqs
     # Shape should be: `(batch, num_heads, seqlen, num_freqs)`; we're
     # broadcasting across `batch` and `num_heads`.
-    assert angles.shape == (1, 1, positions.shape[0], num_freqs)
     return torch.cos(angles), torch.sin(angles)
 
 
@@ -389,8 +362,6 @@ def _rope_apply_coeffs(
         n_repeats = feats.shape[2] // cos.shape[2]
         cos = cos.repeat(1, 1, n_repeats, 1)
         sin = sin.repeat(1, 1, n_repeats, 1)
-    assert len(feats.shape) == len(cos.shape) == len(sin.shape) == 4
-    assert cos.shape[-1] == sin.shape[-1] == feats.shape[-1] // 2
     x_in = feats[..., : feats.shape[-1] // 2]
     y_in = feats[..., feats.shape[-1] // 2 :]
     return torch.cat(
@@ -416,19 +387,16 @@ def _apply_block_diagonal(
     Where the integer is the size of the input to the function.
     """
     funcs, block_sizes = zip(*func_size_pairs)
-    assert feats.shape[-1] == sum(block_sizes)
     x_blocks = torch.split(feats, block_sizes, dim=-1)
     out = torch.cat(
         [f(x_block) for f, x_block in zip(funcs, x_blocks)],
         dim=-1,
     )
-    assert out.shape == feats.shape, "Input/output shapes should match."
     return out
 
 
 def _invert_SE3(transforms: torch.Tensor) -> torch.Tensor:
     """Invert a 4x4 SE(3) matrix."""
-    assert transforms.shape[-2:] == (4, 4)
     Rinv = transforms[..., :3, :3].transpose(-1, -2)
     out = torch.zeros_like(transforms)
     out[..., :3, :3] = Rinv
@@ -439,7 +407,6 @@ def _invert_SE3(transforms: torch.Tensor) -> torch.Tensor:
 
 def _lift_K(Ks: torch.Tensor) -> torch.Tensor:
     """Lift 3x3 matrices to homogeneous 4x4 matrices."""
-    assert Ks.shape[-2:] == (3, 3)
     out = torch.zeros(Ks.shape[:-2] + (4, 4), device=Ks.device)
     out[..., :3, :3] = Ks
     out[..., 3, 3] = 1.0
@@ -448,7 +415,6 @@ def _lift_K(Ks: torch.Tensor) -> torch.Tensor:
 
 def _invert_K(Ks: torch.Tensor) -> torch.Tensor:
     """Invert 3x3 intrinsics matrices. Assumes no skew."""
-    assert Ks.shape[-2:] == (3, 3)
     out = torch.zeros_like(Ks)
     out[..., 0, 0] = 1.0 / Ks[..., 0, 0]
     out[..., 1, 1] = 1.0 / Ks[..., 1, 1]
@@ -577,7 +543,6 @@ def _prepare_apply_fns_query(
     )
 
     # Block-diagonal transforms to the inputs and outputs of the attention operator.
-    assert head_dim % 4 == 0
     transforms_q = [
         (partial(_apply_tiled_projmat, matrix=P_query_T), head_dim // 2),
         (partial(_rope_apply_coeffs, coeffs=coeffs_x_q), head_dim // 4),

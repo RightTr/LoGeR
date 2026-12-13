@@ -50,8 +50,6 @@ def predictions_to_glb(
     Raises:
         ValueError: If input predictions structure is invalid
     """
-    if not isinstance(predictions, dict):
-        raise ValueError("predictions must be a dictionary")
 
     if conf_thres is None:
         conf_thres = 10.0
@@ -59,11 +57,7 @@ def predictions_to_glb(
     # print("Building GLB scene")
     selected_frame_idx = None
     if filter_by_frames != "all" and filter_by_frames != "All":
-        try:
-            # Extract the index part before the colon
-            selected_frame_idx = int(filter_by_frames.split(":")[0])
-        except (ValueError, IndexError):
-            pass
+        selected_frame_idx = int(filter_by_frames.split(":")[0])
 
     if "Pointmap" in prediction_mode:
         # print("Using Pointmap Branch")
@@ -82,10 +76,7 @@ def predictions_to_glb(
     # Get images from predictions
     images = predictions["images"]
     # Use extrinsic matrices instead of pred_extrinsic_list
-    try:
-        camera_matrices = predictions["extrinsic"]
-    except: # set dummy camera matrices for pi3
-        camera_matrices = np.eye(4).reshape(1, 4, 4).repeat(len(images), axis=0)[:, :3, :4]
+    camera_matrices = predictions["extrinsic"]
 
     if mask_sky:
         if target_dir is not None:
@@ -258,10 +249,7 @@ def predictions_gt_comparison_to_glb(
     # Process frame selection
     selected_frame_idx = None
     if filter_by_frames != "all" and filter_by_frames != "All":
-        try:
-            selected_frame_idx = int(filter_by_frames.split(":")[0])
-        except (ValueError, IndexError):
-            pass
+        selected_frame_idx = int(filter_by_frames.split(":")[0])
     
     # Helper function to process point cloud data
     def process_point_cloud(data_dict, is_gt=False, color_offset=(0, 0, 0), gt_conf_mask=None):
@@ -392,12 +380,7 @@ def predictions_gt_comparison_to_glb(
         colormap = matplotlib.colormaps.get_cmap("gist_rainbow")
         
         # Add prediction cameras (original positions)
-        try:
-            pred_camera_matrices = predictions["extrinsic"]
-        except:
-            # Use images from predictions data to determine number of cameras
-            pred_images = gt_predictions.get("images", np.zeros((1, 3, 224, 224)))
-            pred_camera_matrices = np.eye(4).reshape(1, 4, 4).repeat(len(pred_images), axis=0)[:, :3, :4]
+        pred_camera_matrices = predictions["extrinsic"]
         if selected_frame_idx is not None:
             pred_camera_matrices = pred_camera_matrices[selected_frame_idx][None]
         
@@ -440,12 +423,7 @@ def predictions_gt_comparison_to_glb(
             integrate_camera_into_scene(scene_3d, camera_to_world_offset, gt_color, scene_scale)
     
     # Apply scene alignment based on first prediction camera
-    try:
-        pred_camera_matrices = predictions["extrinsic"]
-    except:
-        # Use images from predictions data to determine number of cameras
-        pred_images = gt_predictions.get("images", np.zeros((1, 3, 224, 224)))
-        pred_camera_matrices = np.eye(4).reshape(1, 4, 4).repeat(len(pred_images), axis=0)[:, :3, :4]
+    pred_camera_matrices = predictions["extrinsic"]
     if selected_frame_idx is not None:
         pred_camera_matrices = pred_camera_matrices[selected_frame_idx][None]
     
@@ -629,7 +607,6 @@ def segment_sky(image_path, onnx_session, mask_filename=None):
         np.ndarray: Binary mask where 255 indicates non-sky regions
     """
 
-    assert mask_filename is not None
     image = cv2.imread(image_path)
 
     result_map = run_skyseg(onnx_session, [320, 320], image)
@@ -688,23 +665,18 @@ def run_skyseg(onnx_session, input_size, image):
 
 def download_file_from_url(url, filename):
     """Downloads a file from a Hugging Face model repo, handling redirects."""
-    try:
-        # Get the redirect URL
-        response = requests.get(url, allow_redirects=False)
-        response.raise_for_status()  # Raise HTTPError for bad requests (4xx or 5xx)
+    response = requests.get(url, allow_redirects=False)
+    response.raise_for_status()  # Raise HTTPError for bad requests (4xx or 5xx)
 
-        if response.status_code == 302:  # Expecting a redirect
-            redirect_url = response.headers["Location"]
-            response = requests.get(redirect_url, stream=True)
-            response.raise_for_status()
-        else:
-            print(f"Unexpected status code: {response.status_code}")
-            return
+    if response.status_code == 302:  # Expecting a redirect
+        redirect_url = response.headers["Location"]
+        response = requests.get(redirect_url, stream=True)
+        response.raise_for_status()
+    else:
+        print(f"Unexpected status code: {response.status_code}")
+        return
 
-        with open(filename, "wb") as f:
-            for chunk in response.iter_content(chunk_size=8192):
-                f.write(chunk)
-        print(f"Downloaded {filename} successfully.")
-
-    except requests.exceptions.RequestException as e:
-        print(f"Error downloading file: {e}")
+    with open(filename, "wb") as f:
+        for chunk in response.iter_content(chunk_size=8192):
+            f.write(chunk)
+    print(f"Downloaded {filename} successfully.")

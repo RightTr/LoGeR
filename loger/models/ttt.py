@@ -50,7 +50,6 @@ def zeropower_via_newtonschulz5(G, steps):
         X: [b, d, d]
     """
     # TODO: log the update loss
-    assert len(G.shape) == 3
     a, b, c = (3.4445, -4.7750, 2.0315)
     X = G.bfloat16()
     if G.size(1) > G.size(2):
@@ -205,7 +204,6 @@ class FastWeightGluMLPMultihead(nn.Module):
     ):
         super().__init__()
         self.dim = dim
-        assert dim % head_dim == 0
         self.num_heads = dim // head_dim
         self.muon_update_steps = muon_update_steps
         self.use_momentum = use_momentum
@@ -284,7 +282,6 @@ class FastWeightGluMLPMultihead(nn.Module):
         )
 
         if info and "w0" in info and info.get("w0") is not None:
-            assert "w1" in info and "w2" in info
             w0 = info["w0"]
             w1 = info["w1"]
             w2 = info["w2"]

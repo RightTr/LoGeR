@@ -1,0 +1,59 @@
+# Launch: bash train/run.sh (two GPUs, one sequence per GPU).
+model_config: ckpts/LoGeR_star/original_config.yaml
+loger_checkpoint: ckpts/LoGeR_star/latest.pt
+split_file: configs/MovingDrone_Tiles/split.json
+# Optional local root; original split paths are used when null.
+data_root: null
+device: cuda:0
+seed: 42
+cross_indices: [10, 26]
+satellite_grid: 16
+image_size: [252, 448]
+# Each optimizer step unrolls an entire sequence, carrying satellite + native states.
+sequence_length: 48
+min_sequence_length: 24
+window_size: 8
+overlap_size: 2
+curriculum:
+  enabled: true
+  window_size: [12, 4]
+  overlap_size: [3, 1]
+frame_sampling:
+  weights: [0.4, 0.4, 0.2]  # consecutive / interval / chronological irregular
+  stride_range: [2, 8]
+  color_jitter: 0.15
+satellite_augmentation:
+  mode: footprint  # GT-guided map ROI protocol, as in Terra3R
+  max_side: 1036
+  jitter_patches: 8
+  resize_range: [0.5, 1.0]
+# Deterministic ROI validation; use full to evaluate full-tile localization.
+validation_satellite_mode: footprint
+val_stride: 24
+validate_satellite_ablation: true
+ablation_steps: 4
+sample_stride: 10
+frame_step: 1
+# null selects the sole DOP in metadata; set the year if a scene has multiple.
+dop_year: null
+tile_batch_size: 4
+lambda_camera: 1.0
+lambda_point: 1.0
+lambda_point_3d: 1.0
+lambda_geometry: 1.0
+lambda_alignment: 0.2
+monitor_geometry: true
+warmup: 100
+# Smaller pretrained-attention LR, fresh Cross/PE/SAH trained from scratch.
+frame_attention_lr: 0.00001
+global_attention_lr: 0.00001
+satellite_embedding_lr: 0.0001
+satellite_cross_lr: 0.0001
+sah_lr: 0.0001
+weight_decay: 0.01
+grad_clip: 1.0
+steps: 3000
+log_every: 10
+validate_every: 100
+val_steps: 24
+output: runs/satellite_cross_sah_joint

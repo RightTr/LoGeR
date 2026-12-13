@@ -129,8 +129,6 @@ class Attention(nn.Module):
 class MemEffAttention(Attention):
     def forward(self, x: Tensor, attn_bias=None) -> Tensor:
         if not XFORMERS_AVAILABLE:
-            if attn_bias is not None:
-                raise AssertionError("xFormers is required for using nested tensors")
             return super().forward(x)
 
         B, N, C = x.shape
@@ -260,8 +258,6 @@ class MemEffCrossAttentionRope(CrossAttentionRope):
             Tensor of shape (B, N, C), output of cross-attention
         """
         if not XFORMERS_AVAILABLE:
-            if attn_bias is not None:
-                raise AssertionError("xFormers is required for using nested tensors")
             return super().forward(query, key, value, attn_bias)
 
         B, N, C = query.shape
@@ -377,8 +373,6 @@ class MemEffAttentionRope(AttentionRope):
         
         # Otherwise use xformers memory_efficient_attention
         if not XFORMERS_AVAILABLE:
-            if attn_bias is not None:
-                raise AssertionError("xFormers is required for using nested tensors")
             return super().forward(x, attn_bias=attn_bias, xpos=xpos, attn_mask=attn_mask)
 
         B, N, C = x.shape

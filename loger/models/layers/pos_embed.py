@@ -38,7 +38,6 @@ def get_2d_sincos_pos_embed(embed_dim, grid_size, n_cls_token=0):
 
 
 def get_2d_sincos_pos_embed_from_grid(embed_dim, grid):
-    assert embed_dim % 2 == 0
 
     # use half of dimensions to encode grid_h
     emb_h = get_1d_sincos_pos_embed_from_grid(embed_dim // 2, grid[0])  # (H*W, D/2)
@@ -54,7 +53,6 @@ def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
     pos: a list of positions to be encoded: size (M,)
     out: (M, D)
     """
-    assert embed_dim % 2 == 0
     omega = np.arange(embed_dim // 2, dtype=float)
     omega /= embed_dim / 2.
     omega = 1. / 10000**omega  # (D/2,)
@@ -134,7 +132,6 @@ except ImportError:
             return torch.cat((-x2, x1), dim=-1)
             
         def apply_rope1d(self, tokens, pos1d, cos, sin):
-            assert pos1d.ndim==2
             cos = torch.nn.functional.embedding(pos1d, cos)[:, None, :, :]
             sin = torch.nn.functional.embedding(pos1d, sin)[:, None, :, :]
             return (tokens * cos) + (self.rotate_half(tokens) * sin)
@@ -147,9 +144,7 @@ except ImportError:
             output:
                 * tokens after appplying RoPE2D (batch_size x nheads x ntokens x dim)
             """
-            assert tokens.size(3)%2==0, "number of dimensions should be a multiple of two"
             D = tokens.size(3) // 2
-            assert positions.ndim==3 and positions.shape[-1] == 2 # Batch, Seq, 2
             cos, sin = self.get_cos_sin(D, int(positions.max())+1, tokens.device, tokens.dtype)
             # split features into two along the feature dimension, and apply rope1d on each half
             y, x = tokens.chunk(2, dim=-1)

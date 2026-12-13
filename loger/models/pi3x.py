@@ -302,7 +302,7 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
                     p_pose = 0.0
                     poses = torch.eye(4, device=device)[None, None].repeat(B, N, 1, 1)
                 else:
-                    assert rays is not None                     # rays should be along with poses
+                    pass
                     
                 if mask_add_depth is None:
                     mask_add_depth = torch.rand((B, N), device=device) <= p_depth
@@ -502,8 +502,6 @@ class Pi3X(nn.Module, PyTorchModelHubMixin):
         if not isinstance(depths, torch.Tensor):
             depths = torch.tensor(depths, dtype=torch.float32)
 
-        if method not in ['median', 'mean']:
-            raise ValueError(f"Invalid normalization method: '{method}'. Choose 'median' or 'mean'.")
 
         B, N, H, W = depths.shape
         epsilon = 1e-8

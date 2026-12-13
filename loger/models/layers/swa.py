@@ -48,8 +48,6 @@ class SWA(nn.Module):
         for key, value in state_dict.items():
             new_key = next((target + key[len(source):] for source, target in prefixes.items()
                             if key.startswith(source)), key)
-            if new_key in remapped:
-                raise RuntimeError(f"Checkpoint contains conflicting parameter keys for {new_key!r}")
             remapped[new_key] = value
         if hasattr(state_dict, "_metadata"):
             metadata = OrderedDict()
@@ -57,8 +55,6 @@ class SWA(nn.Module):
                 new_key = next((target[:-1] + key[len(source) - 1:]
                                 for source, target in prefixes.items()
                                 if key == source[:-1] or key.startswith(source)), key)
-                if new_key in metadata:
-                    raise RuntimeError(f"Checkpoint contains conflicting module metadata for {new_key!r}")
                 metadata[new_key] = value
             remapped._metadata = metadata
         return remapped

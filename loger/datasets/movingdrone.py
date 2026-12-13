@@ -11,23 +11,28 @@ import torch
 from scipy.spatial.transform import Rotation
 
 from .base import BaseSequenceDataset
+from .georeferencing import world_to_dop_from_bounds
 
 
 class MovingDroneDataset(BaseSequenceDataset):
-    def __init__(self, sequence_paths, output="rgb", dop_year="2023", **kwargs):
-        if output not in ("rgb", "pose", "geometry", "training"):
-            raise ValueError("output must be rgb, pose, geometry, or training")
+    def __init__(self, sequence_paths, output="rgb", dop_year=None, **kwargs):
         self.output = output
-        self.dop_year = str(dop_year)
+        self.dop_year = str(dop_year) if dop_year is not None else None
         self.scene_cache = {}
+        self.sequence_frame_ids = {}
         self.paths = [Path(path) for path in sequence_paths]
         super().__init__(self.paths, **kwargs)
 
     def _index_frame_ids(self, sequence, video_frame_count):
         if self.output == "rgb":
             return list(range(video_frame_count))
-        return [frame_id for frame_id in sorted(self.load_poses(sequence))
-                if 0 <= frame_id < video_frame_count]
+        ids = [frame_id for frame_id in sorted(self.load_poses(sequence))
+               if 0 <= frame_id < video_frame_count]
+        if self.output == "training":
+            present = {int(path.stem.removeprefix('depth_')) for path in (sequence / 'depth').glob('depth_*.png')}
+            ids = [frame_id for frame_id in ids if frame_id in present]
+        self.sequence_frame_ids[sequence] = ids
+        return ids
 
     def __getitem__(self, index):
         sample = super().__getitem__(index)
@@ -53,11 +58,7 @@ class MovingDroneDataset(BaseSequenceDataset):
 
     def load_depths(self, sequence, frame_id):
         path = sequence / "depth" / f"depth_{frame_id:04d}.png"
-        if not path.parent.is_dir():
-            raise FileNotFoundError(f"Depth requested but missing directory: {path.parent}")
         raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-        if raw is None:
-            raise FileNotFoundError(f"Depth requested but frame is missing: {path}")
         raw = raw.astype(np.float32)
         sidecar = json.loads(path.with_suffix(".json").read_text())
         d_min = float(sidecar.get("depth_min_m", 0.0))
@@ -72,6 +73,8 @@ class MovingDroneDataset(BaseSequenceDataset):
 
     def load_images(self, sequence, frame_ids):
         if sequence not in self._captures:
+            # One worker reads one sample at a time; bound decoder RAM across tiles.
+            self.close()
             self._captures[sequence] = [cv2.VideoCapture(str(sequence / "video.mp4")), None]
         height, width = self.image_size
         images = []
@@ -115,10 +118,17 @@ class MovingDroneDataset(BaseSequenceDataset):
                 depth[raw == 0] = 0
                 depth = cv2.resize(depth, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
                 depths.append(torch.from_numpy(depth.copy()))
+            dop = self.load_dop(sequence)
+            depths = torch.stack(depths)
             return {
                 "poses": relative_poses,
-                "depth": torch.stack(depths),
+                "absolute_poses": pose_mats,
+                "depth": depths,
+                "valid_mask": torch.isfinite(depths) & (depths > 0),
                 "K": K.expand(len(frame_ids), -1, -1).clone(),
+                "dop_size_hw": dop["dop_size_hw"],
+                "dop_gsd_xy": dop["dop_gsd_xy"],
+                "world_to_dop": dop["world_to_dop"],
             }
 
         values = {
@@ -163,18 +173,12 @@ class MovingDroneDataset(BaseSequenceDataset):
             for points, pose in zip(local_points, relative_poses)
         ])
         norm_factor = torch.linalg.vector_norm(global_points[masks], dim=-1).mean()
-        if not torch.isfinite(norm_factor) or norm_factor <= 0:
-            raise ValueError(f"No valid depth points for geometry sample: {sequence}")
         local_points /= norm_factor
         global_points /= norm_factor
         relative_poses[:, :3, 3] /= norm_factor
 
         dop = self.load_dop(sequence)
-        xmin, ymin, xmax, ymax = dop["dop_bounds"].tolist()
-        dop_h, dop_w = dop["dop_size_hw"].tolist()
-        sx, sy = (dop_w - 1) / (xmax - xmin), (dop_h - 1) / (ymax - ymin)
-        world_to_dop = torch.tensor([[sx, 0, -xmin * sx],
-                                     [0, -sy, ymax * sy], [0, 0, 1]], dtype=torch.float32)
+        world_to_dop = dop["world_to_dop"]
         values.update(
             depth_ray_m=ray_depths,
             depth_z_m=z_depths,
@@ -198,13 +202,21 @@ class MovingDroneDataset(BaseSequenceDataset):
         cache = self.scene_cache.setdefault(sequence, {})
         if "dop" not in cache:
             meta = json.loads((sequence / "meta.json").read_text())
-            dop = meta["dops"][f"dop_{self.dop_year}"]
+            dops = meta["dops"]
+            if self.dop_year is not None:
+                dop = dops[f"dop_{self.dop_year}"]
+            else:
+                dop = next(iter(dops.values()))
             path = sequence / dop["file"]
             with rasterio.open(path) as image:
                 size = torch.tensor([image.height, image.width], dtype=torch.long)
+            bounds = torch.tensor(dop["bounds"], dtype=torch.float64)
+            gsd = (bounds[2:] - bounds[:2]) / size.flip(0)
             cache["dop"] = {
                 "dop_path": str(path),
-                "dop_bounds": torch.tensor(dop["bounds"], dtype=torch.float32),
+                "dop_bounds": bounds,
+                "dop_gsd_xy": gsd.float(),
+                "world_to_dop": world_to_dop_from_bounds(bounds, size),
                 "dop_size_hw": size,
             }
         return cache["dop"]

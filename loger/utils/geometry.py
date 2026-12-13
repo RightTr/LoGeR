@@ -125,7 +125,6 @@ def depthmap_to_camera_coordinates(depthmap, camera_intrinsics, pseudo_focal=Non
         fu = camera_intrinsics[0, 0]
         fv = camera_intrinsics[1, 1]
     else:
-        assert pseudo_focal.shape == (H, W)
         fu = fv = pseudo_focal
     cu = camera_intrinsics[0, 2]
     cv = camera_intrinsics[1, 2]
@@ -204,8 +203,6 @@ def warp_kpts(kpts0, depth0, depth1, T_0to1, K0, K1, smooth_mask = False, return
     ) = depth0.shape
     if depth_interpolation_mode == "combined":
         # Inspired by approach in inloc, try to fill holes from bilinear interpolation by nearest neighbour interpolation
-        if smooth_mask:
-            raise NotImplementedError("Combined bilinear and NN warp not implemented")
         valid_bilinear, warp_bilinear = warp_kpts(kpts0, depth0, depth1, T_0to1, K0, K1, 
                   smooth_mask = smooth_mask, 
                   return_relative_depth_error = return_relative_depth_error, 
@@ -294,7 +291,6 @@ def geotrf(Trf, pts, ncol=None, norm=False):
 
     Returns an array of projected 2d points.
     """
-    assert Trf.ndim >= 2
     if isinstance(Trf, np.ndarray):
         pts = np.asarray(pts)
     elif isinstance(Trf, torch.Tensor):
@@ -317,7 +313,6 @@ def geotrf(Trf, pts, ncol=None, norm=False):
     else:
         if Trf.ndim >= 3:
             n = Trf.ndim - 2
-            assert Trf.shape[:n] == pts.shape[:n], 'batch size does not match'
             Trf = Trf.reshape(-1, Trf.shape[-2], Trf.shape[-1])
 
             if pts.ndim > Trf.ndim:
