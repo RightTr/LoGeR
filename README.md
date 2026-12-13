@@ -51,12 +51,10 @@ For evaluation instructions, please refer to:
 
 ## Satellite localization
 
-LoGeR is initialized from its pretrained checkpoint. All 36 decoder blocks
-fine-tune their frame/global attention and attention input normalization (`attn`,
-`norm1`); DINO encoders, decoder MLPs, TTT/SWA and prediction heads remain frozen.
-The satellite projection/PE, two Cross blocks and MLP SAH start from fresh
-initialization. Base-checkpoint satellite weights are excluded. Cross remains
-read-only in the forward pass, while gradients reach the selected LoGeR attention.
+LoGeR is initialized from its pretrained checkpoint and frozen. The satellite
+projection/PE, two Cross blocks and SAH are trained from fresh initialization;
+base-checkpoint satellite weights are excluded. The satellite DINO encoder is
+frozen. Cross reads UAV features without writing UAV states.
 
 Satellite features are computed on demand by a frozen DINOv2-L/14-Reg encoder,
 pooled to 16×16 tokens, receive
@@ -67,7 +65,7 @@ XY translation from the satellite view token and mean spatial tokens.
 Following local Terra3R, prediction and GT use their first camera origin and
 median first-view point distance as a differentiable canonical gauge, shared
 across all recurrent windows of a sequence. Geometry
-supervision compares canonical 3D points/cameras in their first-camera orientation,
+metrics compare canonical 3D points/cameras in their first-camera orientation,
 canonical log-depth, and relative rotations. Point distance uses Terra3R's log-norm
 and per-view 95% trimming. Absolute GT stays outside network inputs. Geographic
 camera XY, dense point XY and point 3D supervision retain fixed 512-pixel units;
@@ -78,17 +76,17 @@ All chunks are projected with that final alignment; overlap frames are assigned 
 the later chunk and geographic losses are weighted by valid frame/pixel counts.
 Validation traces report both each chunk’s online alignment and final alignment.
 
-The objective is `L = 1.0 * L_canonical_geometry + 0.2 * L_geographic`; geographic
-camera/point-XY/point-3D weights are all 1. Frame/global attention use `1e-5`, while
-fresh satellite PE/Cross/SAH use `1e-4`, with warmup/cosine decay. Geometry outputs
-can change during fine-tuning; the satellite branch still never writes UAV states.
+The objective is `L = L_canonical_geometry + 0.2 * L_geographic`; geographic
+camera/point-XY/point-3D weights are all 1. With LoGeR frozen and Cross read-only,
+canonical geometry losses do not reach trainable parameters. SAH uses learning
+rate `1e-4`, with warmup/cosine
+decay; satellite projection/PE and Cross use the same learning rate.
 
-Satellite tokens are initialized once per sequence and carried through every window,
-with gradients across the entire rollout. A fresh sequence resets satellite state;
-native geometry merging and TTT/SWA history keep their original behavior. Cross
-activation checkpointing reduces training memory without truncating state gradients.
+Satellite tokens are initialized once per sequence and carried through every window.
+A fresh sequence resets satellite state; native geometry merging and TTT/SWA
+history keep their original behavior.
 
-Training draws 18 frames per sample, mixing consecutive, interval and
+Training draws 24 frames per sample, mixing consecutive, interval and
 chronologically irregular frames, with sequence-consistent color jitter. Following
 LoGeR's curriculum, chunk/overlap sizes decrease from 12/3 to 4/1. Satellite crops
 follow local Terra3R's 2–98% depth footprint, 8-patch crop jitter and 0.5–1.0 resize;
@@ -103,7 +101,7 @@ across the complete split. It records geographic/geometry metrics, per-window
 alignment/state traces and correct/wrong/shuffled-map comparisons. `footprint`
 validation uses a **GT-guided map ROI**, as in Terra3R; use `--satellite-mode full`
 for full-tile localization. Training writes `train.log`, atomic `status.json`,
-`val/rollout_*.json`, and resumable `latest.pt`/`best.pt` (all trainable attention and satellite parameters, optimizer,
+`val/rollout_*.json`, and resumable `latest.pt`/`best.pt` (all satellite parameters, including frozen projection/Cross, optimizer,
 scheduler, per-rank RNG, epoch and sampler offset). Logs include throughput, timings, learning
 rate, gradient norm, Cross gates, state RMS, process RAM/swap and GPU memory.
 
@@ -117,8 +115,8 @@ synchronized; rank 0 validates and saves checkpoints. The entry points are:
 ```bash
 bash train/run.sh --smoke-steps 3
 bash train/run.sh
-bash train/run.sh --resume runs/satellite_cross_sah_joint/latest.pt
-python -m train.validation --config configs/satellite_cross_sah.yaml --checkpoint runs/satellite_cross_sah_joint/best.pt --max-windows 24
+bash train/run.sh --resume runs/satellite_cross_sah_frozen_loger/latest.pt
+python -m train.validation --config configs/satellite_cross_sah.yaml --checkpoint runs/satellite_cross_sah_frozen_loger/best.pt --max-windows 24
 ```
 
 ## Citation

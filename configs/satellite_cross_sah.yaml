@@ -10,8 +10,8 @@ cross_indices: [10, 26]
 satellite_grid: 16
 image_size: [252, 448]
 # Each optimizer step unrolls an entire sequence, carrying satellite + native states.
-sequence_length: 18
-min_sequence_length: 18
+sequence_length: 24
+min_sequence_length: 24
 window_size: 8
 overlap_size: 2
 curriculum:
@@ -44,9 +44,7 @@ lambda_geometry: 1.0
 lambda_alignment: 0.2
 monitor_geometry: true
 warmup: 100
-# Smaller pretrained-attention LR, fresh Cross/PE/SAH trained from scratch.
-frame_attention_lr: 0.00001
-global_attention_lr: 0.00001
+# Train satellite PE/projection, Cross and SAH; freeze LoGeR and DINO.
 satellite_embedding_lr: 0.0001
 satellite_cross_lr: 0.0001
 sah_lr: 0.0001
@@ -56,4 +54,4 @@ steps: 3000
 log_every: 10
 validate_every: 100
 val_steps: 24
-output: runs/satellite_cross_sah_joint
+output: runs/satellite_cross_sah_frozen_loger

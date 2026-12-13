@@ -49,8 +49,8 @@ def load_model(config, device, joint_checkpoint=None):
     options = yaml.safe_load(Path(config['model_config']).read_text())['model'].copy()
     options.pop('se3', None)
     options.update(satellite_enabled=True, cross_indices=config['cross_indices'],
-                   satellite_grid=config['satellite_grid'], decoder_gradient_checkpointing=True,
-                   ttt_gradient_checkpointing=True)
+                   satellite_grid=config['satellite_grid'], decoder_gradient_checkpointing=False,
+                   ttt_gradient_checkpointing=False)
     base_path = Path(config['loger_checkpoint'])
     model = Pi3(**options)
     checkpoint = torch.load(base_path, map_location='cpu', weights_only=True, mmap=True)
@@ -62,34 +62,29 @@ def load_model(config, device, joint_checkpoint=None):
     del checkpoint, state
     if joint_checkpoint:
         state = torch.load(joint_checkpoint, map_location='cpu', weights_only=False)
-        load_trainable(model, state['trainable'])
+        load_satellite(model, state['satellite'])
     return model.to(device)
 
-def trainable_state(model):
-    names = {name for name, parameter in model.named_parameters() if parameter.requires_grad}
-    return {name: value.detach().cpu() for name, value in model.state_dict().items() if name in names}
+def satellite_state(model):
+    return {name: value.detach().cpu() for name, value in model.state_dict().items()
+            if name.startswith(SATELLITE_PREFIXES)}
 
 
-def load_trainable(model, state):
+def load_satellite(model, state):
     model.load_state_dict(state, strict=False)
 
 
 def build_optimizer(model, config):
-    modules = {
-        'frame_attention': [module for block in model.decoder[::2] for module in (block.attn, block.norm1)],
-        'global_attention': [module for block in model.decoder[1::2] for module in (block.attn, block.norm1)],
-        'satellite_embedding': [model.satellite_embedding],
-        'satellite_cross': [model.satellite_cross],
-        'sah': [model.satellite_sah],
-    }
     groups = []
-    for name, layers in modules.items():
-        parameters = [p for layer in layers for p in layer.parameters() if p.requires_grad]
-        rate = config[f'{name}_lr']
+    for name, module in (('satellite_embedding', model.satellite_embedding),
+                         ('satellite_cross', model.satellite_cross),
+                         ('sah', model.satellite_sah)):
+        parameters = list(module.parameters())
         for decay in (True, False):
             groups.append(dict(name=name + ('_decay' if decay else '_no_decay'),
                                params=[p for p in parameters if (p.ndim >= 2) == decay],
-                               lr=float(rate), weight_decay=float(config['weight_decay']) if decay else 0.))
+                               lr=float(config[f'{name}_lr']),
+                               weight_decay=float(config['weight_decay']) if decay else 0.))
     return torch.optim.AdamW(groups)
 
 
@@ -209,7 +204,7 @@ def train(config, resume=None, smoke_steps=None):
     step, epoch, offset, best = 0, 0, 0, float('inf')
     state = torch.load(resume, map_location='cpu', weights_only=False) if resume else None
     if state:
-        load_trainable(model, state['trainable']); optimizer.load_state_dict(state['optimizer'])
+        load_satellite(model, state['satellite']); optimizer.load_state_dict(state['optimizer'])
         scheduler.load_state_dict(state['scheduler'])
         step, epoch, offset, best = state['step'], state['epoch'], state['offset'], state['best']
     train_model = DistributedDataParallel(model, device_ids=[device.index] if device.type == 'cuda' else None,
@@ -295,7 +290,7 @@ def train(config, resume=None, smoke_steps=None):
                 (output / 'val' / f'rollout_{step:06d}.json').write_text(json.dumps(
                     {'step': step, 'protocol': config.get('validation_satellite_mode', 'full'),
                      'convergence': convergence, 'satellite_ablation': ablations}, indent=2))
-                checkpoint = dict(trainable=trainable_state(model), optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), step=step,
+                checkpoint = dict(satellite=satellite_state(model), optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), step=step,
                                   epoch=epoch, offset=offset, best=best, rank_rng=states, config=config, split=split,
                                   base_commit='e8dd1ef9d9')
                 torch.save(checkpoint, output / 'latest.pt.tmp')

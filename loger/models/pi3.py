@@ -275,25 +275,19 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             rope=self.rope,
         )
         if self.satellite_enabled:
-            self.configure_joint_training()
+            self.configure_satellite_training()
             self.train(self.training)
 
-    def satellite_modules(self):
-        return (self.satellite_embedding, self.satellite_cross, self.satellite_sah)
-
-    def attention_modules(self):
-        return [module for block in self.decoder for module in (block.attn, block.norm1)]
-
-    def configure_joint_training(self):
+    def configure_satellite_training(self):
         self.requires_grad_(False)
-        for module in (*self.attention_modules(), *self.satellite_modules()):
+        for module in (self.satellite_embedding, self.satellite_cross, self.satellite_sah):
             module.requires_grad_(True)
 
     def train(self, mode=True):
         if self.satellite_enabled:
             super().train(False)
             self.training = mode
-            for module in (*self.attention_modules(), *self.satellite_modules()):
+            for module in (self.satellite_embedding, self.satellite_cross, self.satellite_sah):
                 module.train(mode)
         else:
             super().train(mode)
