@@ -58,7 +58,8 @@ The satellite projection/PE, two Cross blocks and MLP SAH start from fresh
 initialization. Base-checkpoint satellite weights are excluded. Cross remains
 read-only in the forward pass, while gradients reach the selected LoGeR attention.
 
-Satellite features are computed on demand, pooled to 16×16 tokens, receive
+Satellite features are computed on demand by a frozen DINOv2-L/14-Reg encoder,
+pooled to 16×16 tokens, receive
 Terra3R-style Fourier position embeddings, and read UAV features after decoder
 indices 10 and 26 (after native TTT/SWA). One MLP predicts gravity, yaw, scale and
 XY translation from the satellite view token and mean spatial tokens.
@@ -72,6 +73,11 @@ and per-view 95% trimming. Absolute GT stays outside network inputs. Geographic
 camera XY, dense point XY and point 3D supervision retain fixed 512-pixel units;
 3D height is relative to the first camera and converted with DOP GSD.
 
+The final recurrent satellite state produces one alignment for the entire trajectory.
+All chunks are projected with that final alignment; overlap frames are assigned to
+the later chunk and geographic losses are weighted by valid frame/pixel counts.
+Validation traces report both each chunk’s online alignment and final alignment.
+
 The objective is `L = 1.0 * L_canonical_geometry + 0.2 * L_geographic`; geographic
 camera/point-XY/point-3D weights are all 1. Frame/global attention use `1e-5`, while
 fresh satellite PE/Cross/SAH use `1e-4`, with warmup/cosine decay. Geometry outputs
@@ -82,7 +88,7 @@ with gradients across the entire rollout. A fresh sequence resets satellite stat
 native geometry merging and TTT/SWA history keep their original behavior. Cross
 activation checkpointing reduces training memory without truncating state gradients.
 
-Training draws 24–48 frames per sample, mixing consecutive, interval and
+Training draws 18 frames per sample, mixing consecutive, interval and
 chronologically irregular frames, with sequence-consistent color jitter. Following
 LoGeR's curriculum, chunk/overlap sizes decrease from 12/3 to 4/1. Satellite crops
 follow local Terra3R's 2–98% depth footprint, 8-patch crop jitter and 0.5–1.0 resize;

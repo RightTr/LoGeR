@@ -10,8 +10,8 @@ cross_indices: [10, 26]
 satellite_grid: 16
 image_size: [252, 448]
 # Each optimizer step unrolls an entire sequence, carrying satellite + native states.
-sequence_length: 48
-min_sequence_length: 24
+sequence_length: 18
+min_sequence_length: 18
 window_size: 8
 overlap_size: 2
 curriculum:
@@ -36,7 +36,7 @@ sample_stride: 10
 frame_step: 1
 # null selects the sole DOP in metadata; set the year if a scene has multiple.
 dop_year: null
-tile_batch_size: 4
+tile_batch_size: 1
 lambda_camera: 1.0
 lambda_point: 1.0
 lambda_point_3d: 1.0

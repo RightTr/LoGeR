@@ -41,11 +41,25 @@ def evaluate(model, loader, satellite_encoder, device, config, criterion, max_st
             values.update({f'native_geometry_{k}': float(v) for k, v in geometry.items()})
         records.append(values)
         trace = []
-        for window in prediction['satellite_windows']:
-            per_window = criterion({'satellite_windows': [window]}, batch)
-            trace.append(dict(start=window['start'], end=window['end'],
-                              camera_xy_rmse_m=float(per_window['camera_xy_rmse_m']),
-                              point_3d_rmse_m=float(per_window['point_3d_rmse_m']),
+        windows = prediction['satellite_windows']
+        for index, window in enumerate(windows):
+            # Online uses this window's phi; final reprojects the same frames using
+            # the last recurrent state. Assign overlap frames to the later chunk.
+            end = windows[index + 1]['start'] if index + 1 < len(windows) else window['end']
+            count = end - window['start']
+            segment = dict(window, end=end,
+                           canonical_points=window['canonical_points'][:, :count],
+                           canonical_cameras=window['canonical_cameras'][:, :count],
+                           camera_poses=window['camera_poses'][:, :count],
+                           local_points=window['local_points'][:, :count])
+            online = criterion.alignment({'satellite_windows': [segment]}, batch)
+            final = criterion.alignment({'satellite_windows': [segment],
+                               'satellite_final_phi': prediction['satellite_final_phi']}, batch)
+            trace.append(dict(start=window['start'], end=end,
+                              camera_xy_rmse_m=float(final['camera_xy_rmse_m']),
+                              point_3d_rmse_m=float(final['point_3d_rmse_m']),
+                              online_camera_xy_rmse_m=float(online['camera_xy_rmse_m']),
+                              online_point_3d_rmse_m=float(online['point_3d_rmse_m']),
                               state_rms=float(window['state_rms']),
                               phi=window['phi'].detach().float().cpu().tolist()))
         traces.append(dict(sequence=batch['sequence'][0], frame_ids=batch['frame_ids'].tolist(),
@@ -62,6 +76,7 @@ def evaluate(model, loader, satellite_encoder, device, config, criterion, max_st
         squared = sum(row[metric] ** 2 * row[count_key] for row in records)
         result[count_key] = count
         result[metric] = (squared / count) ** .5
+    result['alignment_mode'] = 'final_state_full_sequence'
     result['rollout_windows'] = sum(len(t['windows']) for t in traces) / len(traces)
     result['first_window_camera_xy_rmse_m'] = sum(t['windows'][0]['camera_xy_rmse_m'] for t in traces) / len(traces)
     result['last_window_camera_xy_rmse_m'] = sum(t['windows'][-1]['camera_xy_rmse_m'] for t in traces) / len(traces)

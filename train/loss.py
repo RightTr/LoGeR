@@ -4,7 +4,7 @@ import math
 import torch
 import torch.nn.functional as F
 from loger.datasets.georeferencing import transform_xy
-from loger.models.layers.sah import canonicalize_geometry
+from loger.models.layers.sah import canonicalize_geometry, project_to_dop, project_to_dop_3d
 
 
 def depth_to_pointmap(depth, intrinsics):
@@ -146,6 +146,9 @@ class SatelliteGeographicLoss(torch.nn.Module):
 
     def forward(self, prediction, target):
         losses, camera_errors, point_errors, point_3d_errors = [], [], [], []
+        camera_counts, point_counts = [], []
+        windows = prediction['satellite_windows']
+        final_phi = prediction.get('satellite_final_phi', windows[-1]['phi'])
         device = prediction['satellite_windows'][0]['phi'].device
         required = ('absolute_poses', 'depth', 'K', 'world_to_dop')
         t = {key: target[key].to(device).float() for key in required}
@@ -158,17 +161,19 @@ class SatelliteGeographicLoss(torch.nn.Module):
         valid_mask = target['valid_mask'].to(device) if 'valid_mask' in target else None
         crop_mask = target.get('mask_outside_dop')
         crop_hw = target['dop_size_hw'].to(device) if crop_mask is not None and bool(crop_mask.any()) else None
-        for window in prediction['satellite_windows']:
-            start, end = window['start'], window['end']
+        for index, window in enumerate(windows):
+            start = window['start']
+            end = windows[index + 1]['start'] if index + 1 < len(windows) else window['end']
+            count = end - start
             poses = t['absolute_poses'][:, start:end]
             camera_gt = transform_xy(poses[..., :2, 3], matrix)
-            camera = window['camera_xy'].float()
+            camera = project_to_dop(window['canonical_cameras'][:, :count], final_phi).float()
             camera_valid = torch.ones(camera.shape[:-1], device=device, dtype=torch.bool)
             if crop_hw is not None:
                 wh = crop_hw.flip(-1)[:, None]
                 inside = ((camera_gt >= 0) & (camera_gt < wh)).all(-1)
                 camera_valid &= inside | ~crop_mask.to(device).reshape(-1, 1)
-            camera_loss = F.smooth_l1_loss(camera[camera_valid] / norm, camera_gt[camera_valid] / norm, beta=.01)
+            camera_loss = F.smooth_l1_loss(camera[camera_valid] / norm, camera_gt[camera_valid] / norm, beta=.01, reduction='sum')
             local, valid = depth_to_pointmap(t['depth'][:, start:end], t['K'][:, start:end])
             if valid_mask is not None:
                 valid = valid & valid_mask[:, start:end]
@@ -181,12 +186,14 @@ class SatelliteGeographicLoss(torch.nn.Module):
             height_gt_m = world[..., 2] - t['absolute_poses'][:, :1, None, None, 2, 3]
             height_gt_px = height_gt_m / height_gsd[:, None, None, None]
             point_gt_xyz = torch.cat((point_gt, height_gt_px[..., None]), -1)
-            point_xyz = window['point_xyz'].float()
+            point_xyz = project_to_dop_3d(window['canonical_points'][:, :count], final_phi).float()
             point = point_xyz[..., :2]
             valid = valid & torch.isfinite(point_gt_xyz).all(-1) & torch.isfinite(point_xyz).all(-1)
-            point_loss = F.smooth_l1_loss(point[valid] / norm, point_gt[valid] / norm, beta=.01)
-            point_3d_loss = F.smooth_l1_loss(point_xyz[valid] / norm, point_gt_xyz[valid] / norm, beta=.01)
+            point_loss = F.smooth_l1_loss(point[valid] / norm, point_gt[valid] / norm, beta=.01, reduction='sum')
+            point_3d_loss = F.smooth_l1_loss(point_xyz[valid] / norm, point_gt_xyz[valid] / norm, beta=.01, reduction='sum')
             losses.append(torch.stack((camera_loss, point_loss, point_3d_loss)))
+            camera_counts.append(camera_valid.sum())
+            point_counts.append(valid.sum())
             # Metric errors use georeferencing directly; there is no fitted SE3/Sim3.
             camera_errors.append((transform_xy(camera, inverse) - poses[..., :2, 3]).norm(dim=-1)[camera_valid])
             point_delta = transform_xy(point, inverse) - world[..., :2]
@@ -194,7 +201,11 @@ class SatelliteGeographicLoss(torch.nn.Module):
             point_errors.append(point_delta.norm(dim=-1)[valid])
             xyz_delta = torch.cat((point_delta, height_delta[..., None]), -1)
             point_3d_errors.append(xyz_delta.norm(dim=-1)[valid])
-        camera_loss, point_loss, point_3d_loss = torch.stack(losses).mean(0)
+        losses = torch.stack(losses)
+        camera_counts, point_counts = torch.stack(camera_counts), torch.stack(point_counts)
+        camera_loss = losses[:, 0].sum() / (camera_counts.sum() * 2)
+        point_loss = losses[:, 1].sum() / (point_counts.sum() * 2)
+        point_3d_loss = losses[:, 2].sum() / (point_counts.sum() * 3)
         camera_errors = torch.cat(camera_errors)
         point_errors = torch.cat(point_errors)
         point_3d_errors = torch.cat(point_3d_errors)

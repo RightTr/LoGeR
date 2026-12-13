@@ -1,4 +1,4 @@
-"""Encode full DOP images into overlap-merged frozen DINOv2-S patch maps."""
+"""Encode full DOP images into overlap-merged frozen DINOv2-L patch maps."""
 
 from __future__ import annotations
 
@@ -11,21 +11,21 @@ from torch import Tensor, nn
 import torch.nn.functional as F
 from PIL import Image
 
-from .dinov2.hub.backbones import dinov2_vits14_reg
+from .dinov2.hub.backbones import dinov2_vitl14_reg
 
 
 class SatelliteEncoder(nn.Module):
-    """Frozen DINOv2-S/14-Reg with tiled full-map inference and feathered blending."""
+    """Frozen DINOv2-L/14-Reg with tiled full-map inference and feathered blending."""
 
     patch_size = 14
-    embed_dim = 384
+    embed_dim = 1024
     tile_size = 518
     tile_stride = 400
     output_grid = 128
 
     def __init__(self, pretrained: bool = True, tile_batch_size: int = 4):
         super().__init__()
-        self.backbone = dinov2_vits14_reg(pretrained=pretrained)
+        self.backbone = dinov2_vitl14_reg(pretrained=pretrained)
         del self.backbone.mask_token
         self.tile_batch_size = int(tile_batch_size)
         self.register_buffer("image_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
@@ -50,7 +50,7 @@ class SatelliteEncoder(nn.Module):
 
     @torch.no_grad()
     def encode_path(self, path: str | Path, device: torch.device | str) -> Tensor:
-        """Return [1,384,128,128] CPU/GPU features merged in original DOP coordinates."""
+        """Return [1,1024,128,128] features merged in original DOP coordinates."""
         device = torch.device(device)
         with Image.open(path) as source:
             rgb = np.asarray(source.convert("RGB"), dtype=np.uint8).copy()
@@ -130,7 +130,7 @@ def satellite_position_encoding(size_hw, grid, frequencies):
 
 class SatelliteTokenEmbedding(nn.Module):
     """Trainable Terra3R-style PE and projection, separate from the frozen backbone."""
-    def __init__(self, in_dim=384, dim=1024, grid=16):
+    def __init__(self, in_dim=1024, dim=1024, grid=16):
         super().__init__()
         self.in_dim, self.grid = in_dim, grid
         self.position_projection = nn.Linear(32, in_dim)

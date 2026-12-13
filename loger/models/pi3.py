@@ -750,7 +750,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 metric=maybe_detach(metric, no_detach=no_detach),
             )
             if localize:
-                # Keep each alignment in its own pre-merge window gauge.
+                # Keep each window prediction for online monitoring and final trajectory alignment.
                 phi = self.satellite_sah(satellite_state, dop_size_hw)
                 canonical = canonicalize_geometry(points, camera_poses, reference=canonical_reference)
                 canonical_reference = canonical
@@ -796,6 +796,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             merged["attn_gate_scale"] = torch.stack(all_attn_gate_scales).mean()
         if localize:
             merged["satellite_windows"] = satellite_windows
+            merged["satellite_final_phi"] = satellite_windows[-1]["phi"]
         return merged
 
     def _merge_windowed_predictions(self, all_predictions, window_size, overlap_size):
