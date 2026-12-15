@@ -51,19 +51,20 @@ For evaluation instructions, please refer to:
 
 ## Satellite localization
 
-Stage 1 freezes LoGeR and trains the satellite projection/PE, nine satellite
-update blocks, LoopMap-style chunk fusion and SAH. Stage 2 jointly fine-tunes
-LoGeR's temporal decoder, TTT and SWA. Both DINO encoders and all geometry
-decoders/heads remain frozen in both stages. Cross reads UAV features without
-writing UAV states.
+Training jointly fine-tunes LoGeR's temporal decoder, TTT/SWA, satellite
+projection/PE, nine satellite update blocks, LoopMap-style chunk fusion and
+SAH from the first step. Both DINO encoders and all geometry decoders/heads
+remain frozen. Cross reads UAV features without writing UAV states.
 
 Satellite features are computed on demand by a frozen DINOv2-L/14-Reg encoder,
 pooled to 16×16 tokens, receive
 Terra3R-style Fourier position embeddings, and read UAV features after decoder
 indices 3, 7, ..., 35. Each 512D update includes satellite self-attention,
 cross attention and MLP. Across chunks, LoopMap fusion initializes the state as
-`W_X S0 + W_Z S_previous + b`, initialized as `S0`. SAH uses final self-attention
-and shared Refine4 to predict gravity, yaw, scale and XY translation.
+`W_X S0 + W_Z S_previous + b`, initialized as `S0`. The X-VGGT-style SAH
+projects all per-frame Camera tokens from the final two decoder layers and the
+last two Satellite View Tokens to 512D, then uses a shared Transformer Refine4
+readout to predict gravity, yaw, scale and XY translation.
 
 Following local Terra3R, prediction and GT use their first camera origin and
 median first-view point distance as a differentiable canonical gauge, shared
@@ -89,8 +90,8 @@ Satellite tokens are initialized once per sequence and carried through every win
 A fresh sequence resets satellite state; native geometry merging and TTT/SWA
 history keep their original behavior.
 
-Stage 1 uses 24-frame samples (minimum 12), split into 6-frame chunks with
-2-frame overlap; Stage 2 uses 48-frame samples (minimum 24). Satellite crops
+Training uses 48-frame samples (minimum 24), split into 6-frame chunks with
+2-frame overlap. Satellite crops
 follow local Terra3R's 2–98% depth footprint, 8-patch crop jitter and 0.5–1.0 resize;
 the pixel-center affine and GSD are updated together. RGB, depth and pose pairing,
 map loading and augmentations run inside the dataset loader; no
@@ -117,9 +118,7 @@ synchronized; rank 0 validates and saves checkpoints. The entry points are:
 ```bash
 bash train/run.sh --smoke-steps 3
 bash train/run.sh
-bash train/run.sh --resume runs/satellite_cross_sah_stage1/latest.pt
-python -m train.train --config configs/satellite_cross_sah_stage2.yaml --resume runs/satellite_cross_sah_stage1/latest.pt
-python -m train.validation --config configs/satellite_cross_sah_stage2.yaml --checkpoint runs/satellite_cross_sah_stage2/best.pt --max-windows 24
+python -m train.validation --config configs/satellite_cross_sah.yaml --checkpoint runs/satellite_cross_sah_joint/best.pt --max-windows 24
 ```
 
 ## Citation

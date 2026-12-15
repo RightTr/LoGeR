@@ -45,6 +45,9 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             satellite_dim: int = 512,
             satellite_heads: int = 8,
             sah_refine_steps: int = 4,
+            sah_heads: int = 8,
+            sah_transformer_depth: int = 2,
+            sah_mlp_ratio: float = 4.,
             freeze_loger: bool = False,
         ):
         super().__init__()
@@ -141,7 +144,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             self.satellite_cross = nn.ModuleList([
                 SatelliteCrossBlock(satellite_dim, dec_embed_dim, satellite_heads) for _ in self.cross_indices])
             self.satellite_fusion = SatelliteStateFusion(satellite_dim)
-            self.satellite_sah = SatelliteSAH(satellite_dim, dec_embed_dim, satellite_heads,
+            self.satellite_sah = SatelliteSAH(dim=satellite_dim, heads=sah_heads,
+                                              depth=sah_transformer_depth, mlp_ratio=sah_mlp_ratio,
                                               refinements=sah_refine_steps)
         self.decoder_gradient_checkpointing = bool(decoder_gradient_checkpointing)
         self.ttt_gradient_checkpointing = (
@@ -366,6 +370,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         B = BN // N
 
         final_output = []
+        satellite_view_outputs = []
         
         hidden = hidden.reshape(B*N, hw, -1)
 
@@ -513,6 +518,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 else:
                     satellite_state, cross_ratio = cross(satellite_state, uav_readout)
                 self._satellite_cross_ratios.append(cross_ratio)
+                if stage >= len(self.satellite_cross) - 2:
+                    satellite_view_outputs.append(satellite_state[:, 0])
 
             if i+1 in [len(self.decoder)-1, len(self.decoder)]:
                 final_output.append(hidden.reshape(B*N, hw, -1))
@@ -536,6 +543,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             avg_gate_scale,
             avg_attn_gate_scale,
             gate_scales,
+            final_output,
+            satellite_view_outputs,
             satellite_state,
         )
     
@@ -675,7 +684,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                         "ttt": ttt_state,
                         "attn": attn_state,
                     }
-                hidden, pos, ttt_output_info, decode_avg_gate_scale, decode_avg_attn_gate_scale, _decode_gate_scales, satellite_state = self.decode(
+                hidden, pos, ttt_output_info, decode_avg_gate_scale, decode_avg_attn_gate_scale, _decode_gate_scales, decoder_last_two, satellite_last_two, satellite_state = self.decode(
                     hidden_input, Nw, H, W,
                     ttt_dict=ttt_dict,
                     window_size=window_size,
@@ -776,16 +785,20 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             )
             if localize:
                 # Keep each window prediction for online monitoring and final trajectory alignment.
-                # Do not equate LoGeR register tokens with Terra3R camera tokens:
-                # use spatial final-camera-decoder features, pooled per frame instead.
-                camera_tokens = camera_hidden.reshape(B, Nw, camera_hidden.shape[1], -1)
-                camera_tokens = camera_tokens[:, :, self.patch_start_idx:].mean(2)
-                phi = self.satellite_sah(satellite_state, camera_tokens, dop_size_hw)
+                # LoGeR has no VGGT camera token: pool each frame's spatial
+                # tokens from the final two decoder layers, then concatenate.
+                camera_tokens = [x.reshape(B, Nw, x.shape[1], -1)[:, :, self.patch_start_idx:].mean(2)
+                                 for x in decoder_last_two]
+                camera_tokens = torch.cat(camera_tokens, dim=-1)
+                satellite_view = torch.cat(satellite_last_two, dim=-1)
+                sah = self.satellite_sah(camera_tokens, satellite_view, dop_size_hw)
+                phi = sah['phi']
                 canonical = canonicalize_geometry(points, camera_poses, reference=canonical_reference)
                 canonical_reference = canonical
                 point_xyz = project_to_dop_3d(canonical['points'], phi)
                 satellite_windows.append(dict(
                     start=start_idx, end=end_idx, phi=maybe_detach(phi),
+                    phi_steps=[maybe_detach(step) for step in sah['phi_steps']],
                     state_rms=satellite_state.detach().float().square().mean().sqrt(),
                     camera_xy=maybe_detach(project_to_dop(canonical['cameras'], phi)),
                     point_xy=maybe_detach(point_xyz[..., :2]),

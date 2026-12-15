@@ -11,12 +11,12 @@ satellite_grid: 16
 satellite_dim: 512
 satellite_heads: 8
 image_size: [252, 448]
-# Stage 1: recurrent satellite alignment. DINO and geometry decoder/head stay frozen.
-sequence_length: 24
-min_sequence_length: 12
+# Joint recurrent LoGeR + satellite alignment. DINO and geometry decoder/head stay frozen.
+sequence_length: 48
+min_sequence_length: 24
 # Draw the rollout from a longer contiguous span, then feed the sampled frames
 # into LoGeR's 6-frame chunks.  E.g. 48 continuous frames -> 24 at stride 2.
-source_sequence_length: 48
+source_sequence_length: 96
 window_size: 6
 overlap_size: 2
 temporal_sampling:
@@ -41,26 +41,35 @@ lambda_camera: 1.0
 lambda_point: 1.0
 lambda_point_3d: 0.2
 lambda_matching: 0.0
-lambda_geometry: 0.0
-lambda_alignment: 1.0
+lambda_geometry: 1.0
+lambda_alignment: 0.2
 sah_supervision: all
 sah_refine_steps: 4
 sah_refine_decay: 0.6
+sah_mode: xvggt
+sah_dim: 512
+sah_heads: 8
+sah_transformer_depth: 2
+sah_mlp_ratio: 4
 prefix_supervision: true
-final_supervision: true
+final_supervision: false
+prefix_decay: 1.0
 monitor_geometry: true
 warmup: 500
-# Train satellite PE/projection, fusion, Cross and SAH; LoGeR is frozen in Stage 1.
-satellite_embedding_lr: 0.0001
-satellite_cross_lr: 0.0001
-satellite_fusion_lr: 0.0001
-sah_lr: 0.0001
-freeze_loger: true
+# Jointly train LoGeR temporal decoder/TTT/SWA and all satellite modules.
+satellite_embedding_lr: 0.00002
+satellite_cross_lr: 0.00002
+satellite_fusion_lr: 0.00002
+sah_lr: 0.00002
+decoder_lr: 0.00001
+ttt_lr: 0.00005
+swa_lr: 0.00005
+freeze_loger: false
 detach_satellite_state: false
 weight_decay: 0.01
 grad_clip: 1.0
-steps: 10000
+steps: 15000
 log_every: 10
 validate_every: 100
 val_steps: 24
-output: runs/satellite_cross_sah_stage1
+output: runs/satellite_cross_sah_joint

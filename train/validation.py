@@ -53,13 +53,17 @@ def evaluate(model, loader, satellite_encoder, device, config, criterion, max_st
                            camera_poses=window['camera_poses'][:, :count],
                            local_points=window['local_points'][:, :count])
             online = criterion.alignment({'satellite_windows': [segment]}, batch)
-            final_segment = dict(segment, phi=prediction['satellite_final_phi'])
-            final = criterion.alignment({'satellite_windows': [final_segment]}, batch)
+            # Prefix uses phi_t against all geometry observed through t; final
+            # uses the latest sequence state against the same history.
+            prefix = criterion.alignment({'satellite_windows': windows[:index + 1]}, batch)
+            final = criterion.final_alignment({'satellite_windows': windows[:index + 1]}, batch)
             trace.append(dict(start=window['start'], end=end,
                               camera_xy_rmse_m=float(final['camera_xy_rmse_m']),
                               point_3d_rmse_m=float(final['point_3d_rmse_m']),
                               online_camera_xy_rmse_m=float(online['camera_xy_rmse_m']),
                               online_point_3d_rmse_m=float(online['point_3d_rmse_m']),
+                              prefix_camera_xy_rmse_m=float(prefix['camera_xy_rmse_m']),
+                              prefix_point_3d_rmse_m=float(prefix['point_3d_rmse_m']),
                               state_rms=float(window['state_rms']),
                               phi=window['phi'].detach().float().cpu().tolist()))
         traces.append(dict(sequence=batch['sequence'][0], frame_ids=batch['frame_ids'].tolist(),

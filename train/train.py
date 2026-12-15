@@ -51,6 +51,8 @@ def load_model(config, device, joint_checkpoint=None):
     options.update(satellite_enabled=True, cross_indices=config['cross_indices'],
                    satellite_grid=config['satellite_grid'], satellite_dim=config['satellite_dim'],
                    satellite_heads=config['satellite_heads'], sah_refine_steps=config.get('sah_refine_steps', 4), decoder_gradient_checkpointing=False,
+                   sah_heads=config.get('sah_heads', 8), sah_transformer_depth=config.get('sah_transformer_depth', 2),
+                   sah_mlp_ratio=config.get('sah_mlp_ratio', 4.),
                    ttt_gradient_checkpointing=False, freeze_loger=bool(config.get('freeze_loger', False)))
     base_path = Path(config['loger_checkpoint'])
     model = Pi3(**options)

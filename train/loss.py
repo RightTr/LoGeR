@@ -148,9 +148,59 @@ class SatelliteGeographicLoss(torch.nn.Module):
         self.supervision, self.refine_decay = supervision, float(refine_decay)
 
     def forward(self, prediction, target):
+        windows = prediction['satellite_windows']
+        # True prefix supervision: phi_t must align all de-duplicated geometry
+        # accumulated through chunk t, rather than only its current chunk.
+        if self.supervision == 'all' and windows and 'phi_steps' in windows[0]:
+            final_loss = SatelliteGeographicLoss(self.lambda_camera, self.lambda_point,
+                                                  self.lambda_point_3d, 'final', self.refine_decay)
+            prefix_results = []
+            for end in range(len(windows)):
+                refinement_results = []
+                for step, phi in enumerate(windows[end]['phi_steps']):
+                    prefix = []
+                    for window in windows[:end + 1]:
+                        copied = dict(window)
+                        copied.pop('phi_steps', None)
+                        # One current-prefix alignment is applied to all past geometry.
+                        copied['phi'] = phi
+                        prefix.append(copied)
+                    refinement_results.append(final_loss({'satellite_windows': prefix}, target))
+                weights = [self.refine_decay ** (len(refinement_results) - 1 - r)
+                           for r in range(len(refinement_results))]
+                denominator = sum(weights)
+                prefix_results.append({key: sum(weight * value[key] for weight, value in zip(weights, refinement_results)) / denominator
+                                       for key in refinement_results[0]})
+                # RMSE/count are diagnostics for the final refinement of this prefix.
+                for key in ('camera_xy_rmse_m', 'point_xy_rmse_m', 'point_3d_rmse_m', 'camera_count', 'point_count'):
+                    prefix_results[-1][key] = refinement_results[-1][key]
+            result = {key: sum(item[key] for item in prefix_results) / len(prefix_results)
+                      for key in prefix_results[0]}
+            result['prefix_count'] = result['total'].new_tensor(len(prefix_results))
+            return result
+        # Supervise all four X-VGGT refinement projections separately.  This is
+        # deliberately independent from the number of recurrent chunks.
+        if windows and 'phi_steps' in windows[0]:
+            steps = len(windows[0]['phi_steps'])
+            weights = [self.refine_decay ** (steps - 1 - k) for k in range(steps)]
+            denominator = sum(weights)
+            step_results = []
+            for k in range(steps):
+                step_windows = []
+                for window in windows:
+                    copied = dict(window)
+                    copied.pop('phi_steps', None)
+                    copied['phi'] = window['phi_steps'][k]
+                    step_windows.append(copied)
+                step_results.append(self.forward({'satellite_windows': step_windows}, target))
+            result = {key: sum(weight * values[key] for weight, values in zip(weights, step_results)) / denominator
+                      for key in step_results[0]}
+            # Report physical metrics for the final refinement only.
+            for key in ('camera_xy_rmse_m', 'point_xy_rmse_m', 'point_3d_rmse_m', 'camera_count', 'point_count'):
+                result[key] = step_results[-1][key]
+            return result
         losses, camera_errors, point_errors, point_3d_errors = [], [], [], []
         camera_counts, point_counts = [], []
-        windows = prediction['satellite_windows']
         device = prediction['satellite_windows'][0]['phi'].device
         required = ('absolute_poses', 'depth', 'K', 'world_to_dop')
         t = {key: target[key].to(device).float() for key in required}
@@ -166,7 +216,7 @@ class SatelliteGeographicLoss(torch.nn.Module):
         # ``final`` reprojects every historical chunk with the latest global
         # alignment; ``all`` supervises each chunk's online prefix alignment.
         selected = windows
-        weights = [self.refine_decay ** (len(selected) - 1 - i) for i in range(len(selected))]
+        weights = [1.] * len(selected)
         for index, (window, weight) in enumerate(zip(selected, weights)):
             start = window['start']
             end = selected[index + 1]['start'] if index + 1 < len(selected) else window['end']
