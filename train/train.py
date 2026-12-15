@@ -1,4 +1,4 @@
-"""Train the satellite branch with frozen LoGeR."""
+"""Jointly fine-tune LoGeR's temporal modules and the satellite branch."""
 import argparse
 from contextlib import nullcontext
 from datetime import timedelta
@@ -22,26 +22,6 @@ from loger.models.pi3 import Pi3
 from loger.models.satellite_encoder import SatelliteEncoder
 from train.loss import JointLoss
 from train.validation import evaluate
-
-def resource_metrics(device):
-    result = {}
-    for line in Path('/proc/self/status').read_text().splitlines():
-        key, _, value = line.partition(':')
-        if key in ('VmRSS', 'VmSwap'):
-            result[{'VmRSS': 'process_rss_bytes', 'VmSwap': 'process_swap_bytes'}[key]] = int(value.split()[0]) * 1024
-    if device.type == 'cuda':
-        result.update(gpu_allocated_bytes=torch.cuda.memory_allocated(device),
-                      gpu_reserved_bytes=torch.cuda.memory_reserved(device),
-                      gpu_peak_bytes=torch.cuda.max_memory_allocated(device))
-    return result
-
-def write_status(output, **values):
-    path = Path(output) / 'status.json'
-    values.update(updated_unix=time.time(), pid=os.getpid())
-    temporary = path.with_suffix('.json.tmp')
-    temporary.write_text(json.dumps(values, indent=2))
-    os.replace(temporary, path)
-
 
 SATELLITE_PREFIXES = ('satellite_embedding.', 'satellite_cross.', 'satellite_fusion.', 'satellite_sah.')
 
@@ -67,15 +47,6 @@ def load_model(config, device, joint_checkpoint=None):
         state = torch.load(joint_checkpoint, map_location='cpu', weights_only=False)
         load_joint(model, state.get('joint', state.get('satellite', {})))
     return model.to(device)
-
-def satellite_state(model):
-    return {name: value.detach().cpu() for name, value in model.state_dict().items()
-            if name.startswith(SATELLITE_PREFIXES)}
-
-
-def load_satellite(model, state):
-    model.load_state_dict(state, strict=False)
-
 
 def joint_state(model):
     """Store all trainable joint weights, without duplicating frozen base weights."""
@@ -156,14 +127,17 @@ def forward(model, batch, satellite_encoder, dataset, device, config, dop_mode='
     with torch.no_grad(), torch.autocast(device.type, enabled=False):
         features = satellite_encoder.encode_image(image, device).float()
     if dop_mode == 'shuffled':
-        flat = features.flatten(2)
-        order = torch.randperm(flat.shape[-1], generator=torch.Generator().manual_seed(317)).to(features.device)
-        features = flat[:, :, order].reshape_as(features)
+        # Shuffle happens after 16x16 pooling inside SatelliteTokenEmbedding.
+        # This preserves local descriptors while removing their map locations.
+        shuffle_satellite_tokens = True
+    else:
+        shuffle_satellite_tokens = False
     # Absolute poses and all GT geographic data stay outside model inputs.
     return model(batch['rgb'].to(device), satellite_features=features,
                  dop_size_hw=batch['dop_size_hw'].to(device), window_size=int(config['window_size']),
                  overlap_size=int(config['overlap_size']),
-                 detach_satellite_state=bool(config.get('detach_satellite_state', False)), no_detach=True)
+                 detach_satellite_state=bool(config.get('detach_satellite_state', False)),
+                 shuffle_satellite_tokens=shuffle_satellite_tokens, no_detach=True)
 
 def autocast(device):
     return torch.autocast('cuda', dtype=torch.bfloat16) if device.type == 'cuda' else nullcontext()
@@ -183,6 +157,49 @@ def reduce_metrics(losses, world):
         result[metric] = (values[keys.index(metric)] / values[keys.index(count)]).sqrt().item()
         result[count] = values[keys.index(count)].item()
     return result
+
+
+def write_log(output, split, record):
+    """Append compact, machine-readable records; details live in val/ files."""
+    with (Path(output) / f'{split}.log').open('a') as file:
+        file.write(json.dumps(record, sort_keys=True) + '\n')
+
+
+def mean_or_zero(values):
+    return sum(values) / len(values) if values else 0.
+
+
+def train_record(step, losses, optimizer, grad_norm, sequences_per_second, model):
+    return dict(
+        step=step,
+        total=losses['total'],
+        geometry=losses['geometry_total'],
+        alignment=losses['alignment_total'],
+        camera=losses['camera_xy'],
+        point=losses['point_xy'],
+        point3d=losses['point_3d'],
+        camera_xy_rmse_m=losses['camera_xy_rmse_m'],
+        point_xy_rmse_m=losses['point_xy_rmse_m'],
+        lr=optimizer.param_groups[0]['lr'],
+        grad_norm=grad_norm,
+        sequences_per_second=sequences_per_second,
+        satellite_gate=mean_or_zero([float(block.gate.detach().tanh()) for block in model.satellite_cross]),
+        satellite_update_ratio=mean_or_zero([float(value) for value in model._satellite_cross_ratios]),
+    )
+
+
+def format_record(split, record):
+    fields = [f'{split} step={record["step"]}', f'loss={record["total"]:.4f}',
+              f'align={record["alignment"]:.4f}',
+              f'cam={record["camera_xy_rmse_m"]:.2f}m',
+              f'point={record["point_xy_rmse_m"]:.2f}m']
+    if split == 'train':
+        fields.extend((f'lr={record["lr"]:.2e}', f'grad={record["grad_norm"]:.2f}',
+                       f'seq/s={record["sequences_per_second"]:.2f}'))
+    else:
+        fields.extend((f'wrong={record["wrong_camera_xy_rmse_m"]:.2f}m',
+                       f'shuffled={record["shuffled_camera_xy_rmse_m"]:.2f}m'))
+    return ' '.join(fields)
 
 def rng_state():
     return dict(python=random.getstate(), numpy=np.random.get_state(), torch=torch.get_rng_state(),
@@ -242,31 +259,20 @@ def train(config, resume=None, smoke_steps=None):
     else:
         random.seed(seed + rank); np.random.seed(seed + rank); torch.manual_seed(seed + rank)
     stop = step + smoke_steps if smoke_steps is not None else int(config['steps'])
-    if rank == 0:
-        write_status(output, phase='training', step=step, total_steps=stop, **resource_metrics(device))
     last_time, last_step = time.monotonic(), step
     while step < stop:
         if offset == len(loader):
             epoch += 1; offset = 0; sampler.set_epoch(epoch)
             train_ds.set_epoch(epoch)
             iterator = iter(loader)
-        data_start = time.monotonic()
         batch = next(iterator); offset += 1; step += 1
-        data_ms = (time.monotonic() - data_start) * 1000
         current = config
-        if device.type == 'cuda': torch.cuda.reset_peak_memory_stats(device)
-        forward_start = time.monotonic()
         optimizer.zero_grad(set_to_none=True)
         with autocast(device):
             prediction = forward(train_model, batch, satellite_encoder, train_ds, device, current)
             losses = criterion(prediction, batch)
-        if device.type == 'cuda': torch.cuda.synchronize(device)
-        forward_ms = (time.monotonic() - forward_start) * 1000
-        backward_start = time.monotonic()
         losses['total'].backward()
         grad = torch.nn.utils.clip_grad_norm_(parameters, float(config['grad_clip']), error_if_nonfinite=False)
-        if device.type == 'cuda': torch.cuda.synchronize(device)
-        backward_ms = (time.monotonic() - backward_start) * 1000
         optimizer.step()
         scheduler.step()
         log_step = step % int(config['log_every']) == 0 or step == 1
@@ -274,26 +280,14 @@ def train(config, resume=None, smoke_steps=None):
             metrics = reduce_metrics(losses, world)
         if rank == 0 and log_step:
             now = time.monotonic()
-            record = dict(split='train', step=step, grad_norm=float(grad),
-                          world_size=world, batch_size_per_gpu=1, global_batch_size=world,
-                          learning_rates={group['name']: group['lr'] for group in optimizer.param_groups}, data_time_ms=data_ms, forward_time_ms=forward_ms,
-                          backward_time_ms=backward_ms, sequences_per_second=(step - last_step) * world / (now - last_time),
-                          frames=batch['rgb'].shape[1], window_size=current['window_size'], overlap_size=current['overlap_size'],
-                          rollout_windows=len(prediction['satellite_windows']),
-                          satellite_state_rms=[float(w['state_rms']) for w in prediction['satellite_windows']],
-                          satellite_cross_gates=[float(m.gate.detach().tanh()) for m in model.satellite_cross],
-                          satellite_cross_update_ratios=[float(x) for x in model._satellite_cross_ratios],
-                          frame_sampling=batch['frame_sampling'],
-                          temporal_span=batch['temporal_span'].tolist(),
-                          **resource_metrics(device), **metrics)
+            record = train_record(step, metrics, optimizer, float(grad),
+                                  (step - last_step) * world / (now - last_time), model)
             last_time, last_step = now, step
-            write_status(output, phase='training', total_steps=stop, **record)
-            with (output / 'train.log').open('a') as f: f.write(json.dumps(record) + '\n')
-            print(json.dumps(record), flush=True)
+            write_log(output, 'train', record)
+            print(format_record('train', record), flush=True)
         validate = step % int(config['validate_every']) == 0 or step == stop
         if validate:
             if rank == 0:
-                write_status(output, phase='validation', step=step, total_steps=stop, **resource_metrics(device))
                 val = evaluate(model, val_loader, satellite_encoder, device, config, criterion,
                                max_steps=1 if smoke_steps is not None else None)
                 convergence = model._satellite_validation_traces
@@ -309,10 +303,18 @@ def train(config, resume=None, smoke_steps=None):
             if rank == 0:
                 improved = val['camera_xy_rmse_m'] < best
                 best = min(best, val['camera_xy_rmse_m'])
-                record = dict(split='validation', step=step, **val)
-                with (output / 'train.log').open('a') as f: f.write(json.dumps(record) + '\n')
+                record = dict(step=step, total=val['total'], geometry=val['geometry_total'],
+                              alignment=val['alignment_total'], camera=val['camera_xy'],
+                              point=val['point_xy'], point3d=val['point_3d'],
+                              camera_xy_rmse_m=val['camera_xy_rmse_m'],
+                              point_xy_rmse_m=val['point_xy_rmse_m'],
+                              point_3d_rmse_m=val['point_3d_rmse_m'],
+                              wrong_camera_xy_rmse_m=ablations.get('wrong', val)['camera_xy_rmse_m'],
+                              shuffled_camera_xy_rmse_m=ablations.get('shuffled', val)['camera_xy_rmse_m'])
+                write_log(output, 'val', record)
                 (output / 'val').mkdir(exist_ok=True)
-                (output / 'val' / f'step_{step:06d}.json').write_text(json.dumps(record, indent=2))
+                (output / 'val' / f'step_{step:06d}.json').write_text(json.dumps(
+                    {'metrics': val, 'satellite_ablation': ablations}, indent=2))
                 (output / 'val' / f'rollout_{step:06d}.json').write_text(json.dumps(
                     {'step': step, 'protocol': config.get('validation_satellite_mode', 'full'),
                      'convergence': convergence, 'satellite_ablation': ablations}, indent=2))
@@ -322,12 +324,10 @@ def train(config, resume=None, smoke_steps=None):
                 torch.save(checkpoint, output / 'latest.pt.tmp')
                 os.replace(output / 'latest.pt.tmp', output / 'latest.pt')
                 if improved: shutil.copy2(output / 'latest.pt', output / 'best.pt')
-                print(json.dumps(record), flush=True)
+                print(format_record('val', record), flush=True)
             barrier()
             last_time, last_step = time.monotonic(), step
         del prediction, losses, batch
-    if rank == 0:
-        write_status(output, phase='completed', step=step, total_steps=stop, best_camera_xy_rmse_m=best, **resource_metrics(device))
     train_ds.close()
     if rank == 0: val_ds.close()
     if world > 1: dist.destroy_process_group()

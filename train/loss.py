@@ -148,6 +148,24 @@ class SatelliteGeographicLoss(torch.nn.Module):
         self.supervision, self.refine_decay = supervision, float(refine_decay)
 
     def forward(self, prediction, target):
+        """Evaluate one batch with a cache scoped to this top-level call.
+
+        Prefix/refinement evaluation recursively reprojects the same targets many
+        times.  The cache is intentionally attached only while this call is on
+        the stack: it is shared by recursive calls, then removed before the
+        dataloader can hand us the next (different) sample.
+        """
+        cache_key = '_alignment_target_cache'
+        owns_cache = cache_key not in target
+        if owns_cache:
+            target[cache_key] = None
+        try:
+            return self._forward(prediction, target)
+        finally:
+            if owns_cache:
+                target.pop(cache_key, None)
+
+    def _forward(self, prediction, target):
         windows = prediction['satellite_windows']
         # True prefix supervision: phi_t must align all de-duplicated geometry
         # accumulated through chunk t, rather than only its current chunk.
@@ -165,7 +183,9 @@ class SatelliteGeographicLoss(torch.nn.Module):
                         # One current-prefix alignment is applied to all past geometry.
                         copied['phi'] = phi
                         prefix.append(copied)
-                    refinement_results.append(final_loss({'satellite_windows': prefix}, target))
+                    # Stay inside the outer cache scope; do not create a cache
+                    # per prefix/refinement invocation.
+                    refinement_results.append(final_loss._forward({'satellite_windows': prefix}, target))
                 weights = [self.refine_decay ** (len(refinement_results) - 1 - r)
                            for r in range(len(refinement_results))]
                 denominator = sum(weights)
@@ -192,7 +212,7 @@ class SatelliteGeographicLoss(torch.nn.Module):
                     copied.pop('phi_steps', None)
                     copied['phi'] = window['phi_steps'][k]
                     step_windows.append(copied)
-                step_results.append(self.forward({'satellite_windows': step_windows}, target))
+                step_results.append(self._forward({'satellite_windows': step_windows}, target))
             result = {key: sum(weight * values[key] for weight, values in zip(weights, step_results)) / denominator
                       for key in step_results[0]}
             # Report physical metrics for the final refinement only.
@@ -213,6 +233,23 @@ class SatelliteGeographicLoss(torch.nn.Module):
         valid_mask = target['valid_mask'].to(device) if 'valid_mask' in target else None
         crop_mask = target.get('mask_outside_dop')
         crop_hw = target['dop_size_hw'].to(device) if crop_mask is not None and bool(crop_mask.any()) else None
+        # All target geometry is independent of prefix/refinement prediction.
+        # Cache it on the batch so recursive Prefix calls compute it once.
+        cache = target.get('_alignment_target_cache')
+        if cache is None:
+            local_all, valid_all = depth_to_pointmap(t['depth'], t['K'])
+            if valid_mask is not None:
+                valid_all = valid_all & valid_mask
+            poses_all = t['absolute_poses']
+            world_all = torch.einsum('bnij,bnhwj->bnhwi', poses_all[..., :3, :3], local_all) + poses_all[:, :, None, None, :3, 3]
+            point_gt_all = transform_xy(world_all[..., :2], matrix)
+            if crop_hw is not None:
+                wh = crop_hw.flip(-1)[:, None, None, None]
+                valid_all &= ((point_gt_all >= 0) & (point_gt_all < wh)).all(-1) | ~crop_mask.to(device).reshape(-1, 1, 1, 1)
+            height_all = world_all[..., 2] - poses_all[:, :1, None, None, 2, 3]
+            cache = dict(world=world_all, valid=valid_all, point_gt=point_gt_all,
+                         height=height_all, camera_gt=transform_xy(poses_all[..., :2, 3], matrix))
+            target['_alignment_target_cache'] = cache
         # ``final`` reprojects every historical chunk with the latest global
         # alignment; ``all`` supervises each chunk's online prefix alignment.
         selected = windows
@@ -222,7 +259,7 @@ class SatelliteGeographicLoss(torch.nn.Module):
             end = selected[index + 1]['start'] if index + 1 < len(selected) else window['end']
             count = end - start
             poses = t['absolute_poses'][:, start:end]
-            camera_gt = transform_xy(poses[..., :2, 3], matrix)
+            camera_gt = cache['camera_gt'][:, start:end]
             phi = windows[-1]['phi'] if self.supervision == 'final' else window['phi']
             camera = project_to_dop(window['canonical_cameras'][:, :count], phi).float()
             camera_valid = torch.ones(camera.shape[:-1], device=device, dtype=torch.bool)
@@ -231,16 +268,10 @@ class SatelliteGeographicLoss(torch.nn.Module):
                 inside = ((camera_gt >= 0) & (camera_gt < wh)).all(-1)
                 camera_valid &= inside | ~crop_mask.to(device).reshape(-1, 1)
             camera_loss = F.smooth_l1_loss(camera[camera_valid] / norm, camera_gt[camera_valid] / norm, beta=.01, reduction='sum')
-            local, valid = depth_to_pointmap(t['depth'][:, start:end], t['K'][:, start:end])
-            if valid_mask is not None:
-                valid = valid & valid_mask[:, start:end]
-            world = torch.einsum('bnij,bnhwj->bnhwi', poses[..., :3, :3], local) + poses[:, :, None, None, :3, 3]
-            point_gt = transform_xy(world[..., :2], matrix)
-            if crop_hw is not None:
-                wh = crop_hw.flip(-1)[:, None, None, None]
-                inside = ((point_gt >= 0) & (point_gt < wh)).all(-1)
-                valid &= inside | ~crop_mask.to(device).reshape(-1, 1, 1, 1)
-            height_gt_m = world[..., 2] - t['absolute_poses'][:, :1, None, None, 2, 3]
+            valid = cache['valid'][:, start:end]
+            world = cache['world'][:, start:end]
+            point_gt = cache['point_gt'][:, start:end]
+            height_gt_m = cache['height'][:, start:end]
             height_gt_px = height_gt_m / height_gsd[:, None, None, None]
             point_gt_xyz = torch.cat((point_gt, height_gt_px[..., None]), -1)
             point_xyz = project_to_dop_3d(window['canonical_points'][:, :count], phi).float()

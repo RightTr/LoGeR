@@ -18,7 +18,7 @@ class SatelliteSAH(nn.Module):
         self.camera_projection = nn.Sequential(nn.LayerNorm(camera_dim), nn.Linear(camera_dim, dim))
         self.satellite_projection = nn.Sequential(nn.LayerNorm(satellite_dim), nn.Linear(satellite_dim, dim))
         layer = nn.TransformerEncoderLayer(dim, heads, int(dim * mlp_ratio), batch_first=True,
-                                           norm_first=True, activation='gelu')
+                                           norm_first=True, activation='gelu', dropout=0.)
         self.transformer = nn.TransformerEncoder(layer, depth, norm=nn.LayerNorm(dim))
         self.empty_alignment = nn.Parameter(torch.zeros(1, 1, dim))
         self.alignment_embedding = nn.Sequential(nn.Linear(8, dim), nn.GELU(), nn.Linear(dim, dim))
@@ -36,7 +36,15 @@ class SatelliteSAH(nn.Module):
         raw[:, 6:8] = (hw.flip(-1) - 1) / 2
         steps = []
         for step in range(self.refinements):
-            condition = self.empty_alignment.expand(tokens.shape[0], -1, -1) if step == 0 else self.alignment_embedding(activate_phi(raw)).unsqueeze(1)
+            if step == 0:
+                condition = self.empty_alignment.expand(tokens.shape[0], -1, -1)
+            else:
+                # Normalize only the conditioning representation.  Phi itself
+                # remains in DOP pixel units for supervision/projection.
+                condition_phi = activate_phi(raw).clone()
+                condition_phi[:, 5] -= math.log(256.)
+                condition_phi[:, 6:8] = (condition_phi[:, 6:8] - (hw.flip(-1) - 1) / 2) / 512.
+                condition = self.alignment_embedding(condition_phi).unsqueeze(1)
             conditioned = tokens.clone()
             conditioned[:, -1:] = conditioned[:, -1:] + condition
             update = self.transformer(conditioned)[:, -1]

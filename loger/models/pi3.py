@@ -562,6 +562,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         detach_satellite_state = kwargs.pop('detach_satellite_state', False)
         sim3_scale_mode = kwargs.pop('sim3_scale_mode', 'median')
         satellite_features = kwargs.pop("satellite_features", None)
+        shuffle_satellite_tokens = kwargs.pop("shuffle_satellite_tokens", False)
         dop_size_hw = kwargs.pop("dop_size_hw", None)
         localize = self.satellite_enabled and satellite_features is not None
 
@@ -578,7 +579,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         satellite_base = None
         if localize:
             satellite_features = satellite_features.to(self.image_mean.device, non_blocking=True)
-            satellite_base = self.satellite_embedding(satellite_features, dop_size_hw)
+            satellite_base = self.satellite_embedding(satellite_features, dop_size_hw, shuffle_satellite_tokens)
         # --- Unified Windowed Inference ---
         if window_size <= 0 or window_size >= N:
             windows = [(0, N)]

@@ -140,8 +140,13 @@ class SatelliteTokenEmbedding(nn.Module):
         self.view_token = nn.Parameter(torch.zeros(dim))
         self.register_buffer('frequencies', 2. ** torch.arange(8), persistent=False)
 
-    def forward(self, features, dop_size_hw):
+    def forward(self, features, dop_size_hw, shuffle_spatial_tokens=False):
         pooled = F.adaptive_avg_pool2d(features, self.grid).flatten(2).transpose(1, 2)
+        # Ablation: retain each pooled local descriptor while breaking its
+        # geographic correspondence before positional encoding is added.
+        if shuffle_spatial_tokens:
+            order = torch.randperm(pooled.shape[1], device=pooled.device)
+            pooled = pooled[:, order]
         fourier = satellite_position_encoding(dop_size_hw, self.grid, self.frequencies)
         position = self.position_projection(fourier.to(self.position_projection.weight.dtype))
         spatial = self.projection(pooled + position.to(pooled.dtype))
