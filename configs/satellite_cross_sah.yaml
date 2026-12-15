@@ -45,16 +45,19 @@ lambda_camera: 1.0
 lambda_point: 1.0
 lambda_point_3d: 0.2
 lambda_geometry: 1.0
-# Experiment B: strengthen satellite alignment without changing geometry terms.
+# B: block direct SAH gradients to geometry, retain both UAV feature paths.
+geometry_loss_mode: native_loger  # canonical selects the previous geometry loss
+lambda_global: 0.5
+lambda_rotation: 0.1
+lambda_translation: 10.0
+detach_cross_uav_features: false
+detach_sah_camera_tokens: false
 lambda_alignment: 0.5
-sah_supervision: all
 sah_refine_steps: 4
 sah_refine_decay: 0.6
 sah_heads: 8
 sah_transformer_depth: 2
 sah_mlp_ratio: 4
-prefix_supervision: true
-final_supervision: false
 monitor_geometry: true
 warmup: 1000
 # Jointly train LoGeR temporal decoder/TTT/SWA and all satellite modules.
@@ -76,4 +79,4 @@ steps: 15000
 log_every: 10
 validate_every: 100
 val_steps: 24
-output: runs/satellite_cross_sah_joint
+output: runs/satellite_cross_sah_native_b

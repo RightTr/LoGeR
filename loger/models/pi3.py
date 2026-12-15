@@ -50,6 +50,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             sah_mlp_ratio: float = 4.,
             satellite_gradient_checkpointing: bool = True,
             freeze_loger: bool = False,
+            detach_cross_uav_features: bool = False,
+            detach_sah_camera_tokens: bool = False,
         ):
         super().__init__()
 
@@ -136,6 +138,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 rope=self.rope
             ) for _ in range(dec_depth)])
         self.dec_embed_dim = dec_embed_dim
+        self.detach_cross_uav_features = detach_cross_uav_features
+        self.detach_sah_camera_tokens = detach_sah_camera_tokens
         self.satellite_enabled = bool(satellite_enabled)
         self.cross_indices = tuple(cross_indices)
         if self.satellite_enabled:
@@ -514,6 +518,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 stage = self.cross_indices.index(i)
                 cross = self.satellite_cross[stage]
                 uav_readout = hidden.reshape(B, N * hw, -1)
+                if self.detach_cross_uav_features:
+                    uav_readout = uav_readout.detach()
                 if self.training and self.satellite_gradient_checkpointing:
                     satellite_state, cross_ratio = torch.utils.checkpoint.checkpoint(cross, satellite_state, uav_readout, use_reentrant=False)
                 else:
@@ -792,6 +798,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 camera_tokens = [x.reshape(B, Nw, x.shape[1], -1)[:, :, self.patch_start_idx:].mean(2)
                                  for x in decoder_last_two]
                 camera_tokens = torch.cat(camera_tokens, dim=-1)
+                if self.detach_sah_camera_tokens:
+                    camera_tokens = camera_tokens.detach()
                 satellite_view = torch.cat(satellite_last_two, dim=-1)
                 sah = self.satellite_sah(camera_tokens, satellite_view, dop_size_hw)
                 phi = sah['phi']

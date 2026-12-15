@@ -19,6 +19,7 @@ import yaml
 
 from loger.datasets.satellite_training import RecurrentSatelliteDataset
 from loger.models.pi3 import Pi3
+from loger.models.layers.sah import DOP_PIXEL_UNIT
 from loger.models.satellite_encoder import SatelliteEncoder
 from train.loss import JointLoss
 from train.validation import evaluate
@@ -37,6 +38,8 @@ def load_model(config, device, joint_checkpoint=None):
                    ttt_gradient_checkpointing=config.get('ttt_gradient_checkpointing'),
                    satellite_gradient_checkpointing=config.get('satellite_gradient_checkpointing', True),
                    freeze_loger=bool(config.get('freeze_loger', False)))
+    options.update(detach_cross_uav_features=config.get('detach_cross_uav_features', False),
+                   detach_sah_camera_tokens=config.get('detach_sah_camera_tokens', False))
     base_path = Path(config['loger_checkpoint'])
     model = Pi3(**options)
     checkpoint = torch.load(base_path, map_location='cpu', weights_only=True, mmap=True)
@@ -63,30 +66,32 @@ def load_joint(model, state):
 
 
 def build_optimizer(model, config):
-    groups = []
-    covered = set()
-    for name, module in (('satellite_embedding', model.satellite_embedding),
-                         ('satellite_cross', model.satellite_cross),
-                         ('satellite_fusion', model.satellite_fusion),
-                         ('sah', model.satellite_sah)):
-        parameters = list(module.parameters())
-        covered.update(id(parameter) for parameter in parameters)
-        for decay in (True, False):
-            groups.append(dict(name=name + ('_decay' if decay else '_no_decay'),
-                               params=[p for p in parameters if (p.ndim >= 2) == decay],
-                               lr=float(config[f'{name}_lr']),
-                               weight_decay=float(config['weight_decay']) if decay else 0.))
-    # LoGeR temporal modules retain their own fine-tuning rates.
-    buckets = {'decoder': [], 'ttt': [], 'swa': []}
+    # Preserve checkpoint group order, including empty satellite groups.
+    satellites = {
+        'satellite_embedding': model.satellite_embedding,
+        'satellite_cross': model.satellite_cross,
+        'satellite_fusion': model.satellite_fusion,
+        'sah': model.satellite_sah,
+    }
+    buckets = {name: list(module.parameters()) for name, module in satellites.items()}
+    covered = {id(p) for params in buckets.values() for p in params}
+    buckets.update(decoder=[], ttt=[], swa=[])
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad or id(parameter) in covered:
             continue
-        bucket = 'ttt' if name.startswith(('ttt_layers.', 'ttt_gate_projs.')) else ('swa' if name.startswith('swa.') else 'decoder')
+        if name.startswith(('ttt_layers.', 'ttt_gate_projs.')):
+            bucket = 'ttt'
+        elif name.startswith('swa.'):
+            bucket = 'swa'
+        else:
+            bucket = 'decoder'
         buckets[bucket].append(parameter)
+
+    groups = []
     for name, parameters in buckets.items():
         for decay in (True, False):
             selected = [p for p in parameters if (p.ndim >= 2) == decay]
-            if selected:
+            if selected or name in satellites:
                 groups.append(dict(name=name + ('_decay' if decay else '_no_decay'), params=selected,
                                    lr=float(config[f'{name}_lr']),
                                    weight_decay=float(config['weight_decay']) if decay else 0.))
@@ -95,10 +100,13 @@ def build_optimizer(model, config):
 
 def build_criterion(config):
     return JointLoss(config['lambda_camera'], config['lambda_point'], config['lambda_point_3d'],
-                     config.get('lambda_geometry', 0.), config.get('lambda_alignment', 1.),
-                     config.get('sah_supervision', 'all'), config.get('sah_refine_decay', .6),
-                     config.get('monitor_geometry', True), config.get('prefix_supervision', True),
-                     config.get('final_supervision', True))
+                     config.get('lambda_geometry', 1.), config.get('lambda_alignment', .5),
+                     sah_refine_decay=config.get('sah_refine_decay', .6),
+                     monitor_geometry=config.get('monitor_geometry', True),
+                     geometry_loss_mode=config.get('geometry_loss_mode', 'native_loger'),
+                     lambda_global=config.get('lambda_global', .5),
+                     lambda_rotation=config.get('lambda_rotation', .1),
+                     lambda_translation=config.get('lambda_translation', 10.))
 
 
 def curriculum_config(config, step):
@@ -146,21 +154,26 @@ def forward(model, batch, satellite_encoder, dataset, device, config, dop_mode='
             image = torch.from_numpy(np.array(donor, copy=True)).permute(2, 0, 1).float() / 255
     with torch.no_grad(), torch.autocast(device.type, enabled=False):
         features = satellite_encoder.encode_image(image, device).float()
-    if dop_mode == 'shuffled':
-        # Shuffle happens after 16x16 pooling inside SatelliteTokenEmbedding.
-        # This preserves local descriptors while removing their map locations.
-        shuffle_satellite_tokens = True
-    else:
-        shuffle_satellite_tokens = False
     # Absolute poses and all GT geographic data stay outside model inputs.
     return model(batch['rgb'].to(device), satellite_features=features,
                  dop_size_hw=batch['dop_size_hw'].to(device), window_size=int(config['window_size']),
                  overlap_size=int(config['overlap_size']),
                  detach_satellite_state=bool(config.get('detach_satellite_state', False)),
-                 shuffle_satellite_tokens=shuffle_satellite_tokens, no_detach=True)
+                 shuffle_satellite_tokens=(dop_mode == 'shuffled'), no_detach=True)
 
 def autocast(device):
     return torch.autocast('cuda', dtype=torch.bfloat16) if device.type == 'cuda' else nullcontext()
+
+
+def checked_backward(losses, parameters, clip, world):
+    # Complete the DDP reducer on every rank even when one batch is invalid.
+    losses['total'].backward()
+    norm = torch.nn.utils.clip_grad_norm_(parameters, clip, error_if_nonfinite=False)
+    flags = torch.stack((losses['batch_valid'] == 0, ~torch.isfinite(norm))).int()
+    if world > 1:
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+    bad_batch, bad_grad = flags.tolist()
+    return norm, bad_batch, bad_grad
 
 
 def reduce_metrics(losses, world):
@@ -174,7 +187,7 @@ def reduce_metrics(losses, world):
         dist.all_reduce(values)
     result = dict(zip(keys, (values / world).tolist()))
     for metric, count in metrics:
-        result[metric] = (values[keys.index(metric)] / values[keys.index(count)]).sqrt().item()
+        result[metric] = (values[keys.index(metric)] / values[keys.index(count)].clamp_min(1)).sqrt().item()
         result[count] = values[keys.index(count)].item()
     return result
 
@@ -189,11 +202,18 @@ def mean_or_zero(values):
     return sum(values) / len(values) if values else 0.
 
 
+def scale_metrics(values):
+    keys = ('sequence_scale', 'canonical_scale', 'sah_scale', 'effective_metric_scale',
+            'camera_baseline_ratio', 'pointmap_scale_ratio', 'rpe_translation_m')
+    return {key: values[key] for key in keys if key in values}
+
+
 def train_record(step, losses, optimizer, grad_norm, sequences_per_second, model, config):
     return dict(
         step=step,
         total=losses['total'],
         geometry=losses['geometry_total'],
+        **scale_metrics(losses),
         alignment=losses['alignment_total'],
         camera=losses['camera_xy'],
         point=losses['point_xy'],
@@ -276,7 +296,16 @@ def train(config, resume=None, smoke_steps=None):
     step, epoch, offset, best = 0, 0, 0, float('inf')
     state = torch.load(resume, map_location='cpu', weights_only=False) if resume else None
     if state:
-        load_joint(model, state.get('joint', state.get('satellite', {}))); optimizer.load_state_dict(state['optimizer'])
+        joint = state.get('joint', state.get('satellite', {}))
+        load_joint(model, joint)
+        optimizer.load_state_dict(state['optimizer'])
+        if 'satellite_sah.alignment_head.weight' in joint:
+            # dL/d(normalized XY) = 512 * dL/d(pixel XY).
+            for parameter in model.satellite_sah.normalized_head.parameters():
+                moments = optimizer.state.get(parameter, {})
+                if moments:
+                    moments['exp_avg'][6:8].mul_(DOP_PIXEL_UNIT)
+                    moments['exp_avg_sq'][6:8].mul_(DOP_PIXEL_UNIT ** 2)
         scheduler.load_state_dict(state['scheduler'])
         step, epoch, offset, best = state['step'], state['epoch'], state['offset'], state['best']
     train_model = DistributedDataParallel(model, device_ids=[device.index] if device.type == 'cuda' else None,
@@ -290,20 +319,33 @@ def train(config, resume=None, smoke_steps=None):
         random.seed(seed + rank); np.random.seed(seed + rank); torch.manual_seed(seed + rank)
     stop = step + smoke_steps if smoke_steps is not None else int(config['steps'])
     last_time, last_step = time.monotonic(), step
+    consecutive_skips = 0
     while step < stop:
         if offset == len(loader):
             epoch += 1; offset = 0; sampler.set_epoch(epoch)
             train_ds.set_epoch(epoch)
             iterator = iter(loader)
-        batch = next(iterator); offset += 1; step += 1
-        current = curriculum_config(config, step)
+        batch = next(iterator); offset += 1
+        current = curriculum_config(config, step + 1)
         optimizer.zero_grad(set_to_none=True)
         with autocast(device):
             prediction = forward(train_model, batch, satellite_encoder, train_ds, device, current)
-            losses = criterion(prediction, batch)
-        losses['total'].backward()
-        grad = torch.nn.utils.clip_grad_norm_(parameters, float(config['grad_clip']), error_if_nonfinite=False)
+        losses = criterion(prediction, batch)
+        grad, bad_batch, bad_grad = checked_backward(losses, parameters, float(config['grad_clip']), world)
+        if bad_batch or bad_grad:
+            consecutive_skips += 1
+            event = dict(step=step + 1, rank=rank, sequence=str(batch['sequence']),
+                         local_valid=bool(losses['batch_valid']), invalid_batch=bool(bad_batch),
+                         invalid_gradient=bool(bad_grad), consecutive_skips=consecutive_skips)
+            write_log(output, f'skipped_rank{rank}', event)
+            print('Skipped update', event, flush=True)
+            del prediction, losses, batch
+            if consecutive_skips >= 10:
+                raise RuntimeError('10 consecutive invalid updates; see skipped_rank*.log')
+            continue
+        consecutive_skips = 0
         optimizer.step()
+        step += 1
         scheduler.step()
         log_step = step % int(config['log_every']) == 0 or step == 1
         if log_step:
@@ -331,9 +373,10 @@ def train(config, resume=None, smoke_steps=None):
             if world > 1: dist.all_gather_object(states, rng_state())
             else: states[0] = rng_state()
             if rank == 0:
-                improved = val['final_camera_xy_rmse_m'] < best
-                best = min(best, val['final_camera_xy_rmse_m'])
-                record = dict(step=step, total=val['total'], geometry=val['geometry_total'],
+                improved = not val['skipped_sequences'] and val['final_camera_xy_rmse_m'] < best
+                if improved:
+                    best = val['final_camera_xy_rmse_m']
+                record = dict(step=step, skipped_sequences=val['skipped_sequences'], total=val['total'], geometry=val['geometry_total'],
                               alignment=val['alignment_total'], camera=val['camera_xy'],
                               point=val['point_xy'], point3d=val['point_3d'],
                               camera_xy_rmse_m=val['final_camera_xy_rmse_m'],
@@ -344,6 +387,9 @@ def train(config, resume=None, smoke_steps=None):
                               wrong_camera_xy_rmse_m=ablations.get('wrong', val)['final_camera_xy_rmse_m'],
                               shuffled_camera_xy_rmse_m=ablations.get('shuffled', val)['final_camera_xy_rmse_m'],
                               chunk_size=current['window_size'], overlap_size=current['overlap_size'])
+                record.update(scale_metrics(val))
+                if ablations:
+                    record['correct_camera_xy_rmse_m'] = ablations['correct']['final_camera_xy_rmse_m']
                 write_log(output, 'val', record)
                 (output / 'val').mkdir(exist_ok=True)
                 (output / 'val' / f'step_{step:06d}.json').write_text(json.dumps(

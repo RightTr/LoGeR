@@ -20,64 +20,53 @@ def evaluate(model, loader, satellite_encoder, device, config, criterion, max_st
     was_training = model.training
     model.eval()
     records = []
+    skipped = 0
     limit = int(config['val_steps'] if max_steps is None else max_steps)
     count = min(len(loader.dataset), limit) if limit > 0 else len(loader.dataset)
     selected = torch.linspace(0, len(loader.dataset) - 1, count).round().long().tolist()
     batches = (torch.utils.data.default_collate([loader.dataset[i]]) for i in selected)
     traces = []
-    for index, batch in enumerate(batches):
+    for batch in batches:
         with autocast(device):
             prediction = forward(model, batch, satellite_encoder, loader.dataset, device, config, dop_mode)
-            losses = criterion(prediction, batch)
+        prefixes = []
+        losses = criterion(prediction, batch, prefix_metrics=prefixes)
+        if not losses['batch_valid']:
+            skipped += 1
+            print('Invalid validation sequence', batch['sequence'], dop_mode, flush=True)
+            continue
         values = {k: float(v) for k, v in losses.items()}
         # Keep the training Prefix metric and the final global-state metric
         # separate: the latter is used for long-rollout model selection.
-        final_metrics = criterion.final_alignment(prediction, batch)
+        final_metrics = prefixes[-1]
         for key in ('camera_xy_rmse_m', 'point_xy_rmse_m', 'point_3d_rmse_m'):
             values[f'prefix_{key}'] = values[key]
             values[f'final_{key}'] = float(final_metrics[key])
         records.append(values)
         trace = []
         windows = prediction['satellite_windows']
-        for index, window in enumerate(windows):
-            # Online uses this window's phi; final reprojects the same frames using
-            # the last recurrent state. Assign overlap frames to the later chunk.
+        for index, (window, metrics) in enumerate(zip(windows, prefixes)):
             end = windows[index + 1]['start'] if index + 1 < len(windows) else window['end']
-            count = end - window['start']
-            segment = dict(window, end=end,
-                           canonical_points=window['canonical_points'][:, :count],
-                           canonical_cameras=window['canonical_cameras'][:, :count],
-                           camera_poses=window['camera_poses'][:, :count],
-                           local_points=window['local_points'][:, :count])
-            online = criterion.alignment({'satellite_windows': [segment]}, batch)
-            # Prefix uses phi_t against all geometry observed through t; final
-            # uses the latest sequence state against the same history.
-            prefix = criterion.alignment({'satellite_windows': windows[:index + 1]}, batch)
-            final = criterion.final_alignment({'satellite_windows': windows[:index + 1]}, batch)
-            trace.append(dict(start=window['start'], end=end,
-                              camera_xy_rmse_m=float(final['camera_xy_rmse_m']),
-                              point_3d_rmse_m=float(final['point_3d_rmse_m']),
-                              online_camera_xy_rmse_m=float(online['camera_xy_rmse_m']),
-                              online_point_3d_rmse_m=float(online['point_3d_rmse_m']),
-                              prefix_camera_xy_rmse_m=float(prefix['camera_xy_rmse_m']),
-                              prefix_point_3d_rmse_m=float(prefix['point_3d_rmse_m'])))
+            row = dict(start=window['start'], end=end, prefix_end=window['end'])
+            for key in ('camera_xy_rmse_m', 'point_3d_rmse_m'):
+                row[key] = row['prefix_' + key] = float(metrics[key])
+                row['online_' + key] = float(metrics['online_' + key])
+            trace.append(row)
         traces.append(dict(sequence=batch['sequence'][0], frame_ids=batch['frame_ids'].tolist(),
                            protocol=batch['satellite_protocol'][0], windows=trace))
-        if limit > 0 and index + 1 >= limit:
-            break
     model.train(was_training)
     model._satellite_validation_traces = traces
+    if not records:
+        raise RuntimeError(f'No valid validation sequences for {dop_mode}')
     result = {k: sum(row[k] for row in records) / len(records) for k in records[0]}
+    result['skipped_sequences'] = skipped
     for metric, count_key in (('camera_xy_rmse_m', 'camera_count'),
                               ('point_xy_rmse_m', 'point_count'),
                               ('point_3d_rmse_m', 'point_count')):
         count = sum(row[count_key] for row in records)
         squared = sum(row[metric] ** 2 * row[count_key] for row in records)
         result[count_key] = count
-        result[metric] = (squared / count) ** .5
-    for metric in ('camera_xy_rmse_m', 'point_xy_rmse_m', 'point_3d_rmse_m'):
-        result[f'prefix_{metric}'] = sum(row[f'prefix_{metric}'] for row in records) / len(records)
-        result[f'final_{metric}'] = sum(row[f'final_{metric}'] for row in records) / len(records)
+        result[metric] = (squared / max(count, 1)) ** .5
     return result
 
 

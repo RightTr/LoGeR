@@ -5,6 +5,9 @@ from torch import nn
 from torch.nn import functional as F
 
 
+DOP_PIXEL_UNIT = 512.0
+
+
 def activate_phi(raw):
     raw = raw.float()
     return torch.cat((F.normalize(raw[..., :3], dim=-1), F.normalize(raw[..., 3:5], dim=-1), raw[..., 5:]), -1)
@@ -22,34 +25,44 @@ class SatelliteSAH(nn.Module):
         self.transformer = nn.TransformerEncoder(layer, depth, norm=nn.LayerNorm(dim))
         self.empty_alignment = nn.Parameter(torch.zeros(1, 1, dim))
         self.alignment_embedding = nn.Sequential(nn.Linear(8, dim), nn.GELU(), nn.Linear(dim, dim))
-        self.alignment_head = nn.Linear(dim, 8)
-        nn.init.normal_(self.alignment_head.weight, std=1e-4)
-        nn.init.zeros_(self.alignment_head.bias)
+        self.normalized_head = nn.Linear(dim, 8)
+        nn.init.normal_(self.normalized_head.weight, std=1e-4)
+        nn.init.zeros_(self.normalized_head.bias)
         self.register_buffer('initial', torch.tensor((0., 0., 1., 1., 0., math.log(256.), 0., 0.)))
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # Legacy outputs 6:8 were pixel deltas. Rename the head in new checkpoints
+        # so a second load cannot apply the conversion twice.
+        for name in ('weight', 'bias'):
+            old = prefix + 'alignment_head.' + name
+            if old in state_dict:
+                value = state_dict.pop(old).clone()
+                value[6:8] /= DOP_PIXEL_UNIT
+                state_dict[prefix + 'normalized_head.' + name] = value
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(self, camera_tokens, satellite_view, dop_size_hw):
         cameras = self.camera_projection(camera_tokens)
         satellite = self.satellite_projection(satellite_view).unsqueeze(1)
         tokens = torch.cat((cameras, satellite), dim=1)
         hw = torch.as_tensor(dop_size_hw, device=tokens.device, dtype=torch.float32).reshape(-1, 2)
-        raw = self.initial.expand(tokens.shape[0], -1).clone()
-        raw[:, 6:8] = (hw.flip(-1) - 1) / 2
+        center = (hw.flip(-1) - 1) / 2
+        # XY stays center-relative in units of 512 pixels throughout refinement.
+        raw = self.initial.float().expand(tokens.shape[0], -1)
         steps = []
         for step in range(self.refinements):
             if step == 0:
                 condition = self.empty_alignment.expand(tokens.shape[0], -1, -1)
             else:
-                # Normalize only the conditioning representation.  Phi itself
-                # remains in DOP pixel units for supervision/projection.
-                condition_phi = activate_phi(raw).clone()
+                condition_phi = activate_phi(raw)
                 condition_phi[:, 5] -= math.log(256.)
-                condition_phi[:, 6:8] = (condition_phi[:, 6:8] - (hw.flip(-1) - 1) / 2) / 512.
                 condition = self.alignment_embedding(condition_phi).unsqueeze(1)
             conditioned = tokens.clone()
             conditioned[:, -1:] = conditioned[:, -1:] + condition
             update = self.transformer(conditioned)[:, -1]
-            raw = raw + self.alignment_head(update).float()
-            steps.append(activate_phi(raw))
+            raw = raw + self.normalized_head(update).float()
+            xy_pixels = center + raw[:, 6:8] * DOP_PIXEL_UNIT
+            steps.append(torch.cat((activate_phi(raw)[:, :6], xy_pixels), dim=-1))
         return {'phi': steps[-1], 'phi_steps': steps}
 
 
@@ -65,11 +78,13 @@ def canonicalize_geometry(points, camera_poses, grid_size=64, valid_mask=None, r
         if valid_mask is not None:
             valid = valid_mask[:, 0].index_select(1, rows).index_select(2, cols).flatten(1)
             distances = distances.masked_fill(~valid, float('nan'))
-        scale = distances.nanmedian(1).values
+        scale = distances.masked_fill(~torch.isfinite(distances), float('nan')).nanmedian(1).values
     else:
         origin, scale, rotation = reference['origin'], reference['scale'], reference['rotation']
-    return {'points': (points - origin[:, None, None, None]) / scale[:, None, None, None, None],
-            'cameras': (poses[:, :, :3, 3] - origin[:, None]) / scale[:, None, None],
+    # Preserve raw scale for rejection by JointLoss.
+    divisor = torch.where(torch.isfinite(scale) & (scale > 1e-8), scale, 1.)
+    return {'points': (points - origin[:, None, None, None]) / divisor[:, None, None, None, None],
+            'cameras': (poses[:, :, :3, 3] - origin[:, None]) / divisor[:, None, None],
             'origin': origin, 'rotation': rotation, 'scale': scale}
 
 
@@ -82,7 +97,9 @@ def project_to_dop_3d(points, phi):
     c, s = phi[:, 3:4], phi[:, 4:5]
     axes = torch.stack((c * a + s * b, s * a - c * b, gravity), -1)
     flat = points.float().reshape(points.shape[0], -1, 3)
-    xyz = flat @ axes * phi[:, None, 5:6].exp()
+    # Autocast would downcast even float32 matmul inputs.
+    with torch.autocast(device_type=flat.device.type, enabled=False):
+        xyz = flat @ axes * phi[:, None, 5:6].clamp(-80., 80.).exp()
     offset = torch.cat((phi[:, 6:8], phi.new_zeros(len(phi), 1)), -1)
     return (xyz + offset[:, None]).reshape(*points.shape[:-1], 3)
 
