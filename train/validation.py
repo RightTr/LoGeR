@@ -7,7 +7,6 @@ from contextlib import nullcontext
 import torch
 import yaml
 
-from train.loss import LoGeRLoss
 from loger.models.satellite_encoder import SatelliteEncoder
 
 
@@ -21,7 +20,6 @@ def evaluate(model, loader, satellite_encoder, device, config, criterion, max_st
     was_training = model.training
     model.eval()
     records = []
-    geometry_criterion = LoGeRLoss() if config.get('monitor_geometry', False) else None
     limit = int(config['val_steps'] if max_steps is None else max_steps)
     count = min(len(loader.dataset), limit) if limit > 0 else len(loader.dataset)
     selected = torch.linspace(0, len(loader.dataset) - 1, count).round().long().tolist()
@@ -32,13 +30,12 @@ def evaluate(model, loader, satellite_encoder, device, config, criterion, max_st
             prediction = forward(model, batch, satellite_encoder, loader.dataset, device, config, dop_mode)
             losses = criterion(prediction, batch)
         values = {k: float(v) for k, v in losses.items()}
-        if geometry_criterion is not None:
-            geometry = geometry_criterion(prediction, {
-                'depth': batch['depth'].to(device),
-                'intrinsics': batch['K'].to(device),
-                'poses': batch['poses'].to(device),
-            })
-            values.update({f'native_geometry_{k}': float(v) for k, v in geometry.items()})
+        # Keep the training Prefix metric and the final global-state metric
+        # separate: the latter is used for long-rollout model selection.
+        final_metrics = criterion.final_alignment(prediction, batch)
+        for key in ('camera_xy_rmse_m', 'point_xy_rmse_m', 'point_3d_rmse_m'):
+            values[f'prefix_{key}'] = values[key]
+            values[f'final_{key}'] = float(final_metrics[key])
         records.append(values)
         trace = []
         windows = prediction['satellite_windows']
@@ -63,9 +60,7 @@ def evaluate(model, loader, satellite_encoder, device, config, criterion, max_st
                               online_camera_xy_rmse_m=float(online['camera_xy_rmse_m']),
                               online_point_3d_rmse_m=float(online['point_3d_rmse_m']),
                               prefix_camera_xy_rmse_m=float(prefix['camera_xy_rmse_m']),
-                              prefix_point_3d_rmse_m=float(prefix['point_3d_rmse_m']),
-                              state_rms=float(window['state_rms']),
-                              phi=window['phi'].detach().float().cpu().tolist()))
+                              prefix_point_3d_rmse_m=float(prefix['point_3d_rmse_m'])))
         traces.append(dict(sequence=batch['sequence'][0], frame_ids=batch['frame_ids'].tolist(),
                            protocol=batch['satellite_protocol'][0], windows=trace))
         if limit > 0 and index + 1 >= limit:
@@ -80,10 +75,9 @@ def evaluate(model, loader, satellite_encoder, device, config, criterion, max_st
         squared = sum(row[metric] ** 2 * row[count_key] for row in records)
         result[count_key] = count
         result[metric] = (squared / count) ** .5
-    result['alignment_mode'] = 'final_state_full_sequence'
-    result['rollout_windows'] = sum(len(t['windows']) for t in traces) / len(traces)
-    result['first_window_camera_xy_rmse_m'] = sum(t['windows'][0]['camera_xy_rmse_m'] for t in traces) / len(traces)
-    result['last_window_camera_xy_rmse_m'] = sum(t['windows'][-1]['camera_xy_rmse_m'] for t in traces) / len(traces)
+    for metric in ('camera_xy_rmse_m', 'point_xy_rmse_m', 'point_3d_rmse_m'):
+        result[f'prefix_{metric}'] = sum(row[f'prefix_{metric}'] for row in records) / len(records)
+        result[f'final_{metric}'] = sum(row[f'final_{metric}'] for row in records) / len(records)
     return result
 
 

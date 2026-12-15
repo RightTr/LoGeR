@@ -30,10 +30,13 @@ def load_model(config, device, joint_checkpoint=None):
     options.pop('se3', None)
     options.update(satellite_enabled=True, cross_indices=config['cross_indices'],
                    satellite_grid=config['satellite_grid'], satellite_dim=config['satellite_dim'],
-                   satellite_heads=config['satellite_heads'], sah_refine_steps=config.get('sah_refine_steps', 4), decoder_gradient_checkpointing=False,
+                   satellite_heads=config['satellite_heads'], sah_refine_steps=config.get('sah_refine_steps', 4),
+                   decoder_gradient_checkpointing=config.get('decoder_gradient_checkpointing', False),
                    sah_heads=config.get('sah_heads', 8), sah_transformer_depth=config.get('sah_transformer_depth', 2),
                    sah_mlp_ratio=config.get('sah_mlp_ratio', 4.),
-                   ttt_gradient_checkpointing=False, freeze_loger=bool(config.get('freeze_loger', False)))
+                   ttt_gradient_checkpointing=config.get('ttt_gradient_checkpointing'),
+                   satellite_gradient_checkpointing=config.get('satellite_gradient_checkpointing', True),
+                   freeze_loger=bool(config.get('freeze_loger', False)))
     base_path = Path(config['loger_checkpoint'])
     model = Pi3(**options)
     checkpoint = torch.load(base_path, map_location='cpu', weights_only=True, mmap=True)
@@ -73,7 +76,7 @@ def build_optimizer(model, config):
                                params=[p for p in parameters if (p.ndim >= 2) == decay],
                                lr=float(config[f'{name}_lr']),
                                weight_decay=float(config['weight_decay']) if decay else 0.))
-    # Stage 2 separates LoGeR temporal-decoder, TTT and SWA rates.
+    # LoGeR temporal modules retain their own fine-tuning rates.
     buckets = {'decoder': [], 'ttt': [], 'swa': []}
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad or id(parameter) in covered:
@@ -96,6 +99,23 @@ def build_criterion(config):
                      config.get('sah_supervision', 'all'), config.get('sah_refine_decay', .6),
                      config.get('monitor_geometry', True), config.get('prefix_supervision', True),
                      config.get('final_supervision', True))
+
+
+def curriculum_config(config, step):
+    """Interpolate the LoGeR chunk curriculum without mutating saved config."""
+    curriculum = config.get('curriculum', {})
+    if not curriculum.get('enabled', False):
+        return config
+    total = max(int(config['steps']) - 1, 1)
+    progress = min(max(step - 1, 0) / total, 1.)
+
+    def interpolate(name):
+        start, end = (int(value) for value in curriculum[name])
+        return round(start + (end - start) * progress)
+
+    window_size = interpolate('window_size')
+    overlap_size = min(interpolate('overlap_size'), window_size - 1)
+    return {**config, 'window_size': window_size, 'overlap_size': overlap_size}
 
 
 def load_split(config):
@@ -169,7 +189,7 @@ def mean_or_zero(values):
     return sum(values) / len(values) if values else 0.
 
 
-def train_record(step, losses, optimizer, grad_norm, sequences_per_second, model):
+def train_record(step, losses, optimizer, grad_norm, sequences_per_second, model, config):
     return dict(
         step=step,
         total=losses['total'],
@@ -183,6 +203,8 @@ def train_record(step, losses, optimizer, grad_norm, sequences_per_second, model
         lr=optimizer.param_groups[0]['lr'],
         grad_norm=grad_norm,
         sequences_per_second=sequences_per_second,
+        chunk_size=config['window_size'],
+        overlap_size=config['overlap_size'],
         satellite_gate=mean_or_zero([float(block.gate.detach().tanh()) for block in model.satellite_cross]),
         satellite_update_ratio=mean_or_zero([float(value) for value in model._satellite_cross_ratios]),
     )
@@ -196,6 +218,7 @@ def format_record(split, record):
     if split == 'train':
         fields.extend((f'lr={record["lr"]:.2e}', f'grad={record["grad_norm"]:.2f}',
                        f'seq/s={record["sequences_per_second"]:.2f}'))
+        fields.append(f'chunk={record["chunk_size"]}/{record["overlap_size"]}')
     else:
         fields.extend((f'wrong={record["wrong_camera_xy_rmse_m"]:.2f}m',
                        f'shuffled={record["shuffled_camera_xy_rmse_m"]:.2f}m'))
@@ -234,7 +257,14 @@ def train(config, resume=None, smoke_steps=None):
     train_ds, loader, sampler = make_loader(split['train'], config, True, rank, world)
     if rank == 0:
         val_ds, val_loader, _ = make_loader(split['val'], config)
-    satellite_encoder = SatelliteEncoder(pretrained=True, tile_batch_size=int(config['tile_batch_size'])).to(device).eval()
+    # DINOv2's cache download is not multi-process safe: only rank 0 may
+    # create/update it, then the remaining ranks load the completed artifact.
+    if rank == 0:
+        satellite_encoder = SatelliteEncoder(pretrained=True, tile_batch_size=int(config['tile_batch_size'])).to(device).eval()
+    barrier()
+    if rank != 0:
+        satellite_encoder = SatelliteEncoder(pretrained=True, tile_batch_size=int(config['tile_batch_size'])).to(device).eval()
+    barrier()
     model = load_model(config, device).train()
     parameters = [p for p in model.parameters() if p.requires_grad]
     optimizer = build_optimizer(model, config)
@@ -266,7 +296,7 @@ def train(config, resume=None, smoke_steps=None):
             train_ds.set_epoch(epoch)
             iterator = iter(loader)
         batch = next(iterator); offset += 1; step += 1
-        current = config
+        current = curriculum_config(config, step)
         optimizer.zero_grad(set_to_none=True)
         with autocast(device):
             prediction = forward(train_model, batch, satellite_encoder, train_ds, device, current)
@@ -281,36 +311,39 @@ def train(config, resume=None, smoke_steps=None):
         if rank == 0 and log_step:
             now = time.monotonic()
             record = train_record(step, metrics, optimizer, float(grad),
-                                  (step - last_step) * world / (now - last_time), model)
+                                  (step - last_step) * world / (now - last_time), model, current)
             last_time, last_step = now, step
             write_log(output, 'train', record)
             print(format_record('train', record), flush=True)
         validate = step % int(config['validate_every']) == 0 or step == stop
         if validate:
             if rank == 0:
-                val = evaluate(model, val_loader, satellite_encoder, device, config, criterion,
+                val = evaluate(model, val_loader, satellite_encoder, device, current, criterion,
                                max_steps=1 if smoke_steps is not None else None)
                 convergence = model._satellite_validation_traces
                 ablations = {}
                 if config.get('validate_satellite_ablation', True):
                     for mode in ('correct', 'wrong', 'shuffled'):
-                        ablations[mode] = evaluate(model, val_loader, satellite_encoder, device, config, criterion,
+                        ablations[mode] = evaluate(model, val_loader, satellite_encoder, device, current, criterion,
                             max_steps=1 if smoke_steps is not None else int(config.get('ablation_steps', 4)), dop_mode=mode)
             barrier()
             states = [None] * world
             if world > 1: dist.all_gather_object(states, rng_state())
             else: states[0] = rng_state()
             if rank == 0:
-                improved = val['camera_xy_rmse_m'] < best
-                best = min(best, val['camera_xy_rmse_m'])
+                improved = val['final_camera_xy_rmse_m'] < best
+                best = min(best, val['final_camera_xy_rmse_m'])
                 record = dict(step=step, total=val['total'], geometry=val['geometry_total'],
                               alignment=val['alignment_total'], camera=val['camera_xy'],
                               point=val['point_xy'], point3d=val['point_3d'],
-                              camera_xy_rmse_m=val['camera_xy_rmse_m'],
-                              point_xy_rmse_m=val['point_xy_rmse_m'],
-                              point_3d_rmse_m=val['point_3d_rmse_m'],
-                              wrong_camera_xy_rmse_m=ablations.get('wrong', val)['camera_xy_rmse_m'],
-                              shuffled_camera_xy_rmse_m=ablations.get('shuffled', val)['camera_xy_rmse_m'])
+                              camera_xy_rmse_m=val['final_camera_xy_rmse_m'],
+                              point_xy_rmse_m=val['final_point_xy_rmse_m'],
+                              point_3d_rmse_m=val['final_point_3d_rmse_m'],
+                              prefix_camera_xy_rmse_m=val['prefix_camera_xy_rmse_m'],
+                              prefix_point_xy_rmse_m=val['prefix_point_xy_rmse_m'],
+                              wrong_camera_xy_rmse_m=ablations.get('wrong', val)['final_camera_xy_rmse_m'],
+                              shuffled_camera_xy_rmse_m=ablations.get('shuffled', val)['final_camera_xy_rmse_m'],
+                              chunk_size=current['window_size'], overlap_size=current['overlap_size'])
                 write_log(output, 'val', record)
                 (output / 'val').mkdir(exist_ok=True)
                 (output / 'val' / f'step_{step:06d}.json').write_text(json.dumps(

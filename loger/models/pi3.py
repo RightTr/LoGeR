@@ -48,6 +48,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             sah_heads: int = 8,
             sah_transformer_depth: int = 2,
             sah_mlp_ratio: float = 4.,
+            satellite_gradient_checkpointing: bool = True,
             freeze_loger: bool = False,
         ):
         super().__init__()
@@ -71,7 +72,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         self.ttt_insert_after = parsed_ttt_insert_after
         self.attn_insert_after = parsed_attn_insert_after
         self.detach_swa_history = False
-        self.satellite_gradient_checkpointing = True
+        self.satellite_gradient_checkpointing = bool(satellite_gradient_checkpointing)
         self.initialize_swa_from_global = True
         self.uav_encoder = UAVEncoder(pretrained=False)
         self.patch_size = 14
