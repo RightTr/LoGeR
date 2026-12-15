@@ -53,8 +53,8 @@ def evaluate(model, loader, satellite_encoder, device, config, criterion, max_st
                            camera_poses=window['camera_poses'][:, :count],
                            local_points=window['local_points'][:, :count])
             online = criterion.alignment({'satellite_windows': [segment]}, batch)
-            final = criterion.alignment({'satellite_windows': [segment],
-                               'satellite_final_phi': prediction['satellite_final_phi']}, batch)
+            final_segment = dict(segment, phi=prediction['satellite_final_phi'])
+            final = criterion.alignment({'satellite_windows': [final_segment]}, batch)
             trace.append(dict(start=window['start'], end=end,
                               camera_xy_rmse_m=float(final['camera_xy_rmse_m']),
                               point_3d_rmse_m=float(final['point_3d_rmse_m']),

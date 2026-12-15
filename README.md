@@ -51,16 +51,19 @@ For evaluation instructions, please refer to:
 
 ## Satellite localization
 
-LoGeR is initialized from its pretrained checkpoint and frozen. The satellite
-projection/PE, two Cross blocks and SAH are trained from fresh initialization;
-base-checkpoint satellite weights are excluded. The satellite DINO encoder is
-frozen. Cross reads UAV features without writing UAV states.
+Stage 1 freezes LoGeR and trains the satellite projection/PE, nine satellite
+update blocks, LoopMap-style chunk fusion and SAH. Stage 2 jointly fine-tunes
+LoGeR's temporal decoder, TTT and SWA. Both DINO encoders and all geometry
+decoders/heads remain frozen in both stages. Cross reads UAV features without
+writing UAV states.
 
 Satellite features are computed on demand by a frozen DINOv2-L/14-Reg encoder,
 pooled to 16×16 tokens, receive
 Terra3R-style Fourier position embeddings, and read UAV features after decoder
-indices 10 and 26 (after native TTT/SWA). One MLP predicts gravity, yaw, scale and
-XY translation from the satellite view token and mean spatial tokens.
+indices 3, 7, ..., 35. Each 512D update includes satellite self-attention,
+cross attention and MLP. Across chunks, LoopMap fusion initializes the state as
+`W_X S0 + W_Z S_previous + b`, initialized as `S0`. SAH uses final self-attention
+and shared Refine4 to predict gravity, yaw, scale and XY translation.
 
 Following local Terra3R, prediction and GT use their first camera origin and
 median first-view point distance as a differentiable canonical gauge, shared
@@ -86,9 +89,8 @@ Satellite tokens are initialized once per sequence and carried through every win
 A fresh sequence resets satellite state; native geometry merging and TTT/SWA
 history keep their original behavior.
 
-Training draws 24 frames per sample, mixing consecutive, interval and
-chronologically irregular frames, with sequence-consistent color jitter. Following
-LoGeR's curriculum, chunk/overlap sizes decrease from 12/3 to 4/1. Satellite crops
+Stage 1 uses 24-frame samples (minimum 12), split into 6-frame chunks with
+2-frame overlap; Stage 2 uses 48-frame samples (minimum 24). Satellite crops
 follow local Terra3R's 2–98% depth footprint, 8-patch crop jitter and 0.5–1.0 resize;
 the pixel-center affine and GSD are updated together. RGB, depth and pose pairing,
 map loading and augmentations run inside the dataset loader; no
@@ -101,9 +103,9 @@ across the complete split. It records geographic/geometry metrics, per-window
 alignment/state traces and correct/wrong/shuffled-map comparisons. `footprint`
 validation uses a **GT-guided map ROI**, as in Terra3R; use `--satellite-mode full`
 for full-tile localization. Training writes `train.log`, atomic `status.json`,
-`val/rollout_*.json`, and resumable `latest.pt`/`best.pt` (all satellite parameters, including frozen projection/Cross, optimizer,
+`val/rollout_*.json`, and resumable `latest.pt`/`best.pt` (all satellite parameters, optimizer,
 scheduler, per-rank RNG, epoch and sampler offset). Logs include throughput, timings, learning
-rate, gradient norm, Cross gates, state RMS, process RAM/swap and GPU memory.
+rate, gradient norm, Cross gates, per-update ratios, state RMS, process RAM/swap and GPU memory.
 
 Configure checkpoint and data paths in
 [configs/satellite_cross_sah.yaml](/home/right/LoGeR/configs/satellite_cross_sah.yaml).
@@ -115,8 +117,9 @@ synchronized; rank 0 validates and saves checkpoints. The entry points are:
 ```bash
 bash train/run.sh --smoke-steps 3
 bash train/run.sh
-bash train/run.sh --resume runs/satellite_cross_sah_frozen_loger/latest.pt
-python -m train.validation --config configs/satellite_cross_sah.yaml --checkpoint runs/satellite_cross_sah_frozen_loger/best.pt --max-windows 24
+bash train/run.sh --resume runs/satellite_cross_sah_stage1/latest.pt
+python -m train.train --config configs/satellite_cross_sah_stage2.yaml --resume runs/satellite_cross_sah_stage1/latest.pt
+python -m train.validation --config configs/satellite_cross_sah_stage2.yaml --checkpoint runs/satellite_cross_sah_stage2/best.pt --max-windows 24
 ```
 
 ## Citation

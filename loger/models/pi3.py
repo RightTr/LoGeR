@@ -11,6 +11,7 @@ from .layers.block import BlockRope
 from .layers.attention import FlashAttentionRope
 from .layers.swa import SWA
 from .layers.satellite_cross import SatelliteCrossBlock
+from .layers.satellite_fusion import SatelliteStateFusion
 from .satellite_encoder import SatelliteTokenEmbedding
 from .layers.sah import SatelliteSAH, canonicalize_geometry, project_to_dop, project_to_dop_3d
 from .layers.transformer_head import TransformerDecoder, LinearPts3d, ContextOnlyTransformerDecoder
@@ -39,8 +40,12 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             decoder_gradient_checkpointing: bool = False,
             ttt_gradient_checkpointing: Optional[bool] = None,
             satellite_enabled: bool = False,
-            cross_indices=(10, 26),
+            cross_indices=(3, 7, 11, 15, 19, 23, 27, 31, 35),
             satellite_grid: int = 16,
+            satellite_dim: int = 512,
+            satellite_heads: int = 8,
+            sah_refine_steps: int = 4,
+            freeze_loger: bool = False,
         ):
         super().__init__()
 
@@ -130,10 +135,14 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         self.satellite_enabled = bool(satellite_enabled)
         self.cross_indices = tuple(cross_indices)
         if self.satellite_enabled:
-            self.satellite_embedding = SatelliteTokenEmbedding(dim=dec_embed_dim, grid=satellite_grid)
+            if any(i < 0 or i >= dec_depth for i in self.cross_indices):
+                raise ValueError(f"cross_indices must be decoder block indices in [0, {dec_depth - 1}]")
+            self.satellite_embedding = SatelliteTokenEmbedding(dim=satellite_dim, grid=satellite_grid)
             self.satellite_cross = nn.ModuleList([
-                SatelliteCrossBlock(dim=dec_embed_dim, heads=dec_num_heads) for _ in self.cross_indices])
-            self.satellite_sah = SatelliteSAH(dim=dec_embed_dim)
+                SatelliteCrossBlock(satellite_dim, dec_embed_dim, satellite_heads) for _ in self.cross_indices])
+            self.satellite_fusion = SatelliteStateFusion(satellite_dim)
+            self.satellite_sah = SatelliteSAH(satellite_dim, dec_embed_dim, satellite_heads,
+                                              refinements=sah_refine_steps)
         self.decoder_gradient_checkpointing = bool(decoder_gradient_checkpointing)
         self.ttt_gradient_checkpointing = (
             self.decoder_gradient_checkpointing if ttt_gradient_checkpointing is None
@@ -275,22 +284,37 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             rope=self.rope,
         )
         if self.satellite_enabled:
-            self.configure_satellite_training()
+            self.configure_satellite_training(freeze_loger)
             self.train(self.training)
 
-    def configure_satellite_training(self):
-        self.requires_grad_(False)
-        for module in (self.satellite_embedding, self.satellite_cross, self.satellite_sah):
-            module.requires_grad_(True)
+    def configure_satellite_training(self, freeze_loger=False):
+        """Configure Stage 1 satellite-only or Stage 2 joint temporal training."""
+        self.requires_grad_(True)
+        # The UAV DINOv2 encoder is a fixed feature extractor.
+        self.uav_encoder.requires_grad_(False)
+        # Geometry decoders/heads stay fixed; the alignment objective can tune
+        # the original LoGeR decoder, register/PE tokens, TTT and SWA instead.
+        for module in (self.point_decoder, self.point_head, self.conf_decoder, self.conf_head,
+                       self.camera_decoder, self.camera_head, self.metric_decoder, self.metric_head):
+            if module is not None:
+                module.requires_grad_(False)
+        if self.metric_token is not None:
+            self.metric_token.requires_grad_(False)
+        if freeze_loger:
+            for name, parameter in self.named_parameters():
+                if not name.startswith('satellite_'):
+                    parameter.requires_grad_(False)
 
     def train(self, mode=True):
+        super().train(mode)
+        # Frozen feature and geometry modules must not update running/statistical
+        # state even though the LoGeR temporal path is in training mode.
         if self.satellite_enabled:
-            super().train(False)
-            self.training = mode
-            for module in (self.satellite_embedding, self.satellite_cross, self.satellite_sah):
-                module.train(mode)
-        else:
-            super().train(mode)
+            self.uav_encoder.eval()
+            for module in (self.point_decoder, self.point_head, self.conf_decoder, self.conf_head,
+                           self.camera_decoder, self.camera_head, self.metric_decoder, self.metric_head):
+                if module is not None:
+                    module.eval()
         return self
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
@@ -485,9 +509,10 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 cross = self.satellite_cross[stage]
                 uav_readout = hidden.reshape(B, N * hw, -1)
                 if self.training and self.satellite_gradient_checkpointing:
-                    satellite_state = torch.utils.checkpoint.checkpoint(cross, satellite_state, uav_readout, use_reentrant=False)
+                    satellite_state, cross_ratio = torch.utils.checkpoint.checkpoint(cross, satellite_state, uav_readout, use_reentrant=False)
                 else:
-                    satellite_state = cross(satellite_state, uav_readout)
+                    satellite_state, cross_ratio = cross(satellite_state, uav_readout)
+                self._satellite_cross_ratios.append(cross_ratio)
 
             if i+1 in [len(self.decoder)-1, len(self.decoder)]:
                 final_output.append(hidden.reshape(B*N, hw, -1))
@@ -525,6 +550,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         reset_every = kwargs.pop('reset_every', 0)  # reset TTT / adapter state every N windows (0 disables)
         turn_off_ttt = kwargs.pop('turn_off_ttt', False)
         turn_off_swa = kwargs.pop('turn_off_swa', False)
+        detach_satellite_state = kwargs.pop('detach_satellite_state', False)
         sim3_scale_mode = kwargs.pop('sim3_scale_mode', 'median')
         satellite_features = kwargs.pop("satellite_features", None)
         dop_size_hw = kwargs.pop("dop_size_hw", None)
@@ -584,6 +610,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 w1 = [None] * len(self.ttt_insert_after)
                 w2 = [None] * len(self.ttt_insert_after)
 
+        self._satellite_cross_ratios = []
         satellite_windows = []
         canonical_reference = None
         # A sequence owns one satellite state; a new forward always starts clean.
@@ -594,6 +621,10 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         
         windows_iter = windows
         for window_idx, (start_idx, end_idx) in enumerate(windows_iter):
+            # LoopMap recurrence: original satellite tokens are reinjected by
+            # W_X while W_Z learns how much of the full prior state to retain.
+            previous_satellite = satellite_state.detach() if detach_satellite_state and satellite_state is not None else satellite_state
+            satellite_state = self.satellite_fusion(satellite_base, previous_satellite if window_idx else None) if localize else None
             if reset_every > 0 and window_idx > 0 and window_idx % reset_every == 0:
                 reset_adaptive_states()
             imgs_w = imgs[:, start_idx:end_idx]  # (B, Nw, C, H, W)
@@ -745,7 +776,11 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             )
             if localize:
                 # Keep each window prediction for online monitoring and final trajectory alignment.
-                phi = self.satellite_sah(satellite_state, dop_size_hw)
+                # Do not equate LoGeR register tokens with Terra3R camera tokens:
+                # use spatial final-camera-decoder features, pooled per frame instead.
+                camera_tokens = camera_hidden.reshape(B, Nw, camera_hidden.shape[1], -1)
+                camera_tokens = camera_tokens[:, :, self.patch_start_idx:].mean(2)
+                phi = self.satellite_sah(satellite_state, camera_tokens, dop_size_hw)
                 canonical = canonicalize_geometry(points, camera_poses, reference=canonical_reference)
                 canonical_reference = canonical
                 point_xyz = project_to_dop_3d(canonical['points'], phi)

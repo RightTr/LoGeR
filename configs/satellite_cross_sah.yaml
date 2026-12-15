@@ -6,22 +6,22 @@ split_file: configs/MovingDrone_Tiles/split.json
 data_root: null
 device: cuda:0
 seed: 42
-cross_indices: [10, 26]
+cross_indices: [3, 7, 11, 15, 19, 23, 27, 31, 35]
 satellite_grid: 16
+satellite_dim: 512
+satellite_heads: 8
 image_size: [252, 448]
-# Each optimizer step unrolls an entire sequence, carrying satellite + native states.
+# Stage 1: recurrent satellite alignment. DINO and geometry decoder/head stay frozen.
 sequence_length: 24
-min_sequence_length: 24
-window_size: 8
+min_sequence_length: 12
+# Draw the rollout from a longer contiguous span, then feed the sampled frames
+# into LoGeR's 6-frame chunks.  E.g. 48 continuous frames -> 24 at stride 2.
+source_sequence_length: 48
+window_size: 6
 overlap_size: 2
-curriculum:
-  enabled: true
-  window_size: [12, 4]
-  overlap_size: [3, 1]
-frame_sampling:
-  weights: [0.4, 0.4, 0.2]  # consecutive / interval / chronological irregular
-  stride_range: [2, 8]
-  color_jitter: 0.15
+temporal_sampling:
+  stride_range: [1, 2]
+  validation_stride: 1
 satellite_augmentation:
   mode: footprint  # GT-guided map ROI protocol, as in Terra3R
   max_side: 1036
@@ -39,19 +39,28 @@ dop_year: null
 tile_batch_size: 1
 lambda_camera: 1.0
 lambda_point: 1.0
-lambda_point_3d: 1.0
-lambda_geometry: 1.0
-lambda_alignment: 0.2
+lambda_point_3d: 0.2
+lambda_matching: 0.0
+lambda_geometry: 0.0
+lambda_alignment: 1.0
+sah_supervision: all
+sah_refine_steps: 4
+sah_refine_decay: 0.6
+prefix_supervision: true
+final_supervision: true
 monitor_geometry: true
-warmup: 100
-# Train satellite PE/projection, Cross and SAH; freeze LoGeR and DINO.
+warmup: 500
+# Train satellite PE/projection, fusion, Cross and SAH; LoGeR is frozen in Stage 1.
 satellite_embedding_lr: 0.0001
 satellite_cross_lr: 0.0001
+satellite_fusion_lr: 0.0001
 sah_lr: 0.0001
+freeze_loger: true
+detach_satellite_state: false
 weight_decay: 0.01
 grad_clip: 1.0
-steps: 3000
+steps: 10000
 log_every: 10
 validate_every: 100
 val_steps: 24
-output: runs/satellite_cross_sah_frozen_loger
+output: runs/satellite_cross_sah_stage1

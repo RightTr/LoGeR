@@ -1,4 +1,4 @@
-"""Jointly fine-tune LoGeR frame/global attention and a fresh satellite branch."""
+"""Train the satellite branch with frozen LoGeR."""
 import argparse
 from contextlib import nullcontext
 from datetime import timedelta
@@ -43,14 +43,15 @@ def write_status(output, **values):
     os.replace(temporary, path)
 
 
-SATELLITE_PREFIXES = ('satellite_embedding.', 'satellite_cross.', 'satellite_sah.')
+SATELLITE_PREFIXES = ('satellite_embedding.', 'satellite_cross.', 'satellite_fusion.', 'satellite_sah.')
 
 def load_model(config, device, joint_checkpoint=None):
     options = yaml.safe_load(Path(config['model_config']).read_text())['model'].copy()
     options.pop('se3', None)
     options.update(satellite_enabled=True, cross_indices=config['cross_indices'],
-                   satellite_grid=config['satellite_grid'], decoder_gradient_checkpointing=False,
-                   ttt_gradient_checkpointing=False)
+                   satellite_grid=config['satellite_grid'], satellite_dim=config['satellite_dim'],
+                   satellite_heads=config['satellite_heads'], sah_refine_steps=config.get('sah_refine_steps', 4), decoder_gradient_checkpointing=False,
+                   ttt_gradient_checkpointing=False, freeze_loger=bool(config.get('freeze_loger', False)))
     base_path = Path(config['loger_checkpoint'])
     model = Pi3(**options)
     checkpoint = torch.load(base_path, map_location='cpu', weights_only=True, mmap=True)
@@ -76,21 +77,41 @@ def load_satellite(model, state):
 
 def build_optimizer(model, config):
     groups = []
+    covered = set()
     for name, module in (('satellite_embedding', model.satellite_embedding),
                          ('satellite_cross', model.satellite_cross),
+                         ('satellite_fusion', model.satellite_fusion),
                          ('sah', model.satellite_sah)):
         parameters = list(module.parameters())
+        covered.update(id(parameter) for parameter in parameters)
         for decay in (True, False):
             groups.append(dict(name=name + ('_decay' if decay else '_no_decay'),
                                params=[p for p in parameters if (p.ndim >= 2) == decay],
                                lr=float(config[f'{name}_lr']),
                                weight_decay=float(config['weight_decay']) if decay else 0.))
+    # Stage 2 separates LoGeR temporal-decoder, TTT and SWA rates.
+    buckets = {'decoder': [], 'ttt': [], 'swa': []}
+    for name, parameter in model.named_parameters():
+        if not parameter.requires_grad or id(parameter) in covered:
+            continue
+        bucket = 'ttt' if name.startswith(('ttt_layers.', 'ttt_gate_projs.')) else ('swa' if name.startswith('swa.') else 'decoder')
+        buckets[bucket].append(parameter)
+    for name, parameters in buckets.items():
+        for decay in (True, False):
+            selected = [p for p in parameters if (p.ndim >= 2) == decay]
+            if selected:
+                groups.append(dict(name=name + ('_decay' if decay else '_no_decay'), params=selected,
+                                   lr=float(config[f'{name}_lr']),
+                                   weight_decay=float(config['weight_decay']) if decay else 0.))
     return torch.optim.AdamW(groups)
 
 
 def build_criterion(config):
     return JointLoss(config['lambda_camera'], config['lambda_point'], config['lambda_point_3d'],
-                     config['lambda_geometry'], config['lambda_alignment'])
+                     config.get('lambda_geometry', 0.), config.get('lambda_alignment', 1.),
+                     config.get('sah_supervision', 'all'), config.get('sah_refine_decay', .6),
+                     config.get('monitor_geometry', True), config.get('prefix_supervision', True),
+                     config.get('final_supervision', True))
 
 
 def load_split(config):
@@ -128,7 +149,8 @@ def forward(model, batch, satellite_encoder, dataset, device, config, dop_mode='
     # Absolute poses and all GT geographic data stay outside model inputs.
     return model(batch['rgb'].to(device), satellite_features=features,
                  dop_size_hw=batch['dop_size_hw'].to(device), window_size=int(config['window_size']),
-                 overlap_size=int(config['overlap_size']), no_detach=True)
+                 overlap_size=int(config['overlap_size']),
+                 detach_satellite_state=bool(config.get('detach_satellite_state', False)), no_detach=True)
 
 def autocast(device):
     return torch.autocast('cuda', dtype=torch.bfloat16) if device.type == 'cuda' else nullcontext()
@@ -147,16 +169,6 @@ def reduce_metrics(losses, world):
     for metric, count in metrics:
         result[metric] = (values[keys.index(metric)] / values[keys.index(count)]).sqrt().item()
         result[count] = values[keys.index(count)].item()
-    return result
-
-def rollout_config(config, step):
-    result = dict(config)
-    curriculum = config.get('curriculum', {})
-    if curriculum.get('enabled', False):
-        progress = min(max(step - 1, 0) / max(int(config['steps']) - 1, 1), 1.)
-        for key in ('window_size', 'overlap_size'):
-            start, end = curriculum[key]
-            result[key] = round(start + (end - start) * progress)
     return result
 
 def rng_state():
@@ -228,7 +240,7 @@ def train(config, resume=None, smoke_steps=None):
         data_start = time.monotonic()
         batch = next(iterator); offset += 1; step += 1
         data_ms = (time.monotonic() - data_start) * 1000
-        current = rollout_config(config, step)
+        current = config
         if device.type == 'cuda': torch.cuda.reset_peak_memory_stats(device)
         forward_start = time.monotonic()
         optimizer.zero_grad(set_to_none=True)
@@ -257,6 +269,7 @@ def train(config, resume=None, smoke_steps=None):
                           rollout_windows=len(prediction['satellite_windows']),
                           satellite_state_rms=[float(w['state_rms']) for w in prediction['satellite_windows']],
                           satellite_cross_gates=[float(m.gate.detach().tanh()) for m in model.satellite_cross],
+                          satellite_cross_update_ratios=[float(x) for x in model._satellite_cross_ratios],
                           frame_sampling=batch['frame_sampling'],
                           temporal_span=batch['temporal_span'].tolist(),
                           **resource_metrics(device), **metrics)

@@ -98,18 +98,24 @@ class RecurrentSatelliteDataset(MovingDroneDataset):
     def __init__(self, paths, config, training=False):
         self.training_samples = training
         self.seed, self.epoch = int(config['seed']), 0
-        self.sampling = config.get('frame_sampling', {}) if training else {}
         self.crop_options = dict(config.get('satellite_augmentation', {}))
         if not training:
             self.crop_options.update(jitter_patches=0, resize_range=[1., 1.])
             self.crop_options['mode'] = config.get('validation_satellite_mode', self.crop_options.get('mode', 'full'))
-        frames = int(config.get('sequence_length', config['window_size']))
-        self.min_frames = int(config.get('min_sequence_length', frames)) if training else frames
-        super().__init__(paths, output='training', mode='window', window_size=frames,
+        self.sequence_length = int(config.get('sequence_length', config['window_size']))
+        self.min_sequence_length = int(config.get('min_sequence_length', self.sequence_length))
+        self.source_sequence_length = int(config.get('source_sequence_length', self.sequence_length))
+        if not 1 <= self.min_sequence_length <= self.sequence_length <= self.source_sequence_length:
+            raise ValueError('expected 1 <= min_sequence_length <= sequence_length <= source_sequence_length')
+        sampling = dict(config.get('temporal_sampling', {}))
+        self.temporal_stride_range = tuple(int(x) for x in sampling.get('stride_range', [1, 1]))
+        if len(self.temporal_stride_range) != 2 or self.temporal_stride_range[0] < 1:
+            raise ValueError('temporal_sampling.stride_range must be [positive_min, max]')
+        self.validation_temporal_stride = int(sampling.get('validation_stride', 1))
+        super().__init__(paths, output='training', mode='window', window_size=self.source_sequence_length,
                          stride=int(config['sample_stride'] if training else config.get('val_stride', config['sample_stride'])),
-                         frame_step=int(config['frame_step']), image_size=tuple(config['image_size']),
+                         frame_step=int(config.get('source_frame_step', config['frame_step'])), image_size=tuple(config['image_size']),
                          dop_year=config.get('dop_year'))
-        self.sequence_ids = self.sequence_frame_ids
         for sequence in self.paths:
             self.load_intrinsics(sequence)
             self.load_dop(sequence)
@@ -120,34 +126,27 @@ class RecurrentSatelliteDataset(MovingDroneDataset):
     def __getitem__(self, index):
         sequence, base_ids = self.index[index]
         generator = torch.Generator().manual_seed(self.seed + self.epoch * 1000003 + index)
-        ids, mode = list(base_ids), 'fixed'
+        source_ids = list(base_ids)
+        # Select a temporally downsampled rollout from one longer continuous
+        # source window.  Chunks are formed later by Pi3 from this selected
+        # sequence, so every chunk sees the same temporal sampling policy.
         if self.training_samples:
-            count = int(torch.randint(self.min_frames, len(ids) + 1, (), generator=generator))
-            available = self.sequence_ids[sequence]
-            anchor = available.index(ids[0])
-            tail = available[anchor:]
-            weights = torch.tensor(self.sampling.get('weights', [1., 0., 0.]))
-            selected = int(torch.multinomial(weights, 1, generator=generator))
-            mode = ('consecutive', 'interval', 'irregular')[selected]
-            stride_low, stride_high = self.sampling.get('stride_range', [2, 8])
-            stride = 1 if selected == 0 else int(torch.randint(stride_low, stride_high + 1, (), generator=generator))
-            stride = max(1, min(stride, (len(tail) - 1) // max(count - 1, 1)))
-            if selected == 2:
-                span = min(len(tail), 1 + (count - 1) * stride)
-                positions = torch.randperm(span - 1, generator=generator)[:count - 1].add(1).sort().values.tolist()
-                ids = [tail[0]] + [tail[i] for i in positions]
-            else:
-                ids = tail[:count * stride:stride]
+            count = int(torch.randint(self.min_sequence_length, self.sequence_length + 1, (), generator=generator))
+            requested_stride = int(torch.randint(self.temporal_stride_range[0], self.temporal_stride_range[1] + 1,
+                                                 (), generator=generator))
+        else:
+            count, requested_stride = self.sequence_length, self.validation_temporal_stride
+        max_stride = max(1, (len(source_ids) - 1) // max(count - 1, 1))
+        temporal_stride = min(requested_stride, max_stride)
+        span = (count - 1) * temporal_stride + 1
+        offset_limit = len(source_ids) - span
+        offset = int(torch.randint(offset_limit + 1, (), generator=generator)) if self.training_samples and offset_limit else 0
+        ids = source_ids[offset:offset + span:temporal_stride]
         fps = self.sequence_fps[sequence]
         sample = dict(sequence=str(sequence), scene=sequence.parent.name, variant=sequence.name,
                       frame_ids=torch.tensor(ids), timestamps=torch.tensor(ids, dtype=torch.float64) / fps,
-                      frame_sampling=mode, temporal_span=torch.tensor(ids[-1] - ids[0]))
+                      frame_sampling=f'stride_{temporal_stride}', temporal_span=torch.tensor(ids[-1] - ids[0]),
+                      source_frame_ids=torch.tensor(source_ids), temporal_stride=torch.tensor(temporal_stride))
         sample['rgb'] = self.load_images(sequence, ids)
         sample.update(self.load_requested_fields(sequence, ids))
-        # A sequence-consistent photometric perturbation leaves depth and intrinsics intact.
-        jitter = float(self.sampling.get('color_jitter', 0.))
-        if self.training_samples and jitter:
-            brightness, contrast = 1 + (torch.rand(2, generator=generator) * 2 - 1) * jitter
-            rgb = sample['rgb'] * brightness
-            sample['rgb'] = ((rgb - rgb.mean((-2, -1), keepdim=True)) * contrast + rgb.mean((-2, -1), keepdim=True)).clamp(0, 1)
         return prepare_satellite(sample, self.load_dop(sequence), self.crop_options, generator)

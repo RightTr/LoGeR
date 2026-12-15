@@ -138,17 +138,19 @@ class LoGeRLoss(torch.nn.Module):
 
 
 class SatelliteGeographicLoss(torch.nn.Module):
-    def __init__(self, lambda_camera=1., lambda_point=1., lambda_point_3d=1.):
+    def __init__(self, lambda_camera=1., lambda_point=1., lambda_point_3d=1., supervision='all', refine_decay=.6):
         super().__init__()
         self.lambda_camera = lambda_camera
         self.lambda_point = lambda_point
         self.lambda_point_3d = lambda_point_3d
+        if supervision not in ('all', 'final'):
+            raise ValueError("sah_supervision must be 'all' or 'final'")
+        self.supervision, self.refine_decay = supervision, float(refine_decay)
 
     def forward(self, prediction, target):
         losses, camera_errors, point_errors, point_3d_errors = [], [], [], []
         camera_counts, point_counts = [], []
         windows = prediction['satellite_windows']
-        final_phi = prediction.get('satellite_final_phi', windows[-1]['phi'])
         device = prediction['satellite_windows'][0]['phi'].device
         required = ('absolute_poses', 'depth', 'K', 'world_to_dop')
         t = {key: target[key].to(device).float() for key in required}
@@ -161,13 +163,18 @@ class SatelliteGeographicLoss(torch.nn.Module):
         valid_mask = target['valid_mask'].to(device) if 'valid_mask' in target else None
         crop_mask = target.get('mask_outside_dop')
         crop_hw = target['dop_size_hw'].to(device) if crop_mask is not None and bool(crop_mask.any()) else None
-        for index, window in enumerate(windows):
+        # ``final`` reprojects every historical chunk with the latest global
+        # alignment; ``all`` supervises each chunk's online prefix alignment.
+        selected = windows
+        weights = [self.refine_decay ** (len(selected) - 1 - i) for i in range(len(selected))]
+        for index, (window, weight) in enumerate(zip(selected, weights)):
             start = window['start']
-            end = windows[index + 1]['start'] if index + 1 < len(windows) else window['end']
+            end = selected[index + 1]['start'] if index + 1 < len(selected) else window['end']
             count = end - start
             poses = t['absolute_poses'][:, start:end]
             camera_gt = transform_xy(poses[..., :2, 3], matrix)
-            camera = project_to_dop(window['canonical_cameras'][:, :count], final_phi).float()
+            phi = windows[-1]['phi'] if self.supervision == 'final' else window['phi']
+            camera = project_to_dop(window['canonical_cameras'][:, :count], phi).float()
             camera_valid = torch.ones(camera.shape[:-1], device=device, dtype=torch.bool)
             if crop_hw is not None:
                 wh = crop_hw.flip(-1)[:, None]
@@ -186,14 +193,14 @@ class SatelliteGeographicLoss(torch.nn.Module):
             height_gt_m = world[..., 2] - t['absolute_poses'][:, :1, None, None, 2, 3]
             height_gt_px = height_gt_m / height_gsd[:, None, None, None]
             point_gt_xyz = torch.cat((point_gt, height_gt_px[..., None]), -1)
-            point_xyz = project_to_dop_3d(window['canonical_points'][:, :count], final_phi).float()
+            point_xyz = project_to_dop_3d(window['canonical_points'][:, :count], phi).float()
             point = point_xyz[..., :2]
             valid = valid & torch.isfinite(point_gt_xyz).all(-1) & torch.isfinite(point_xyz).all(-1)
             point_loss = F.smooth_l1_loss(point[valid] / norm, point_gt[valid] / norm, beta=.01, reduction='sum')
             point_3d_loss = F.smooth_l1_loss(point_xyz[valid] / norm, point_gt_xyz[valid] / norm, beta=.01, reduction='sum')
-            losses.append(torch.stack((camera_loss, point_loss, point_3d_loss)))
-            camera_counts.append(camera_valid.sum())
-            point_counts.append(valid.sum())
+            losses.append(weight * torch.stack((camera_loss, point_loss, point_3d_loss)))
+            camera_counts.append(camera_valid.sum() * weight)
+            point_counts.append(valid.sum() * weight)
             # Metric errors use georeferencing directly; there is no fitted SE3/Sim3.
             camera_errors.append((transform_xy(camera, inverse) - poses[..., :2, 3]).norm(dim=-1)[camera_valid])
             point_delta = transform_xy(point, inverse) - world[..., :2]
@@ -275,14 +282,40 @@ class CanonicalGeometryLoss(torch.nn.Module):
 
 
 class JointLoss(torch.nn.Module):
-    def __init__(self, lambda_camera=1., lambda_point=1., lambda_point_3d=1., lambda_geometry=1., lambda_alignment=.2):
+    def __init__(self, lambda_camera=1., lambda_point=1., lambda_point_3d=1., lambda_geometry=0., lambda_alignment=1.,
+                 sah_supervision='all', sah_refine_decay=.6, monitor_geometry=True,
+                 prefix_supervision=True, final_supervision=True):
         super().__init__()
-        self.alignment = SatelliteGeographicLoss(lambda_camera, lambda_point, lambda_point_3d)
+        self.alignment = SatelliteGeographicLoss(lambda_camera, lambda_point, lambda_point_3d,
+                                                 sah_supervision, sah_refine_decay)
+        self.final_alignment = SatelliteGeographicLoss(lambda_camera, lambda_point, lambda_point_3d,
+                                                       'final', sah_refine_decay)
         self.geometry = CanonicalGeometryLoss()
         self.lambda_geometry, self.lambda_alignment = lambda_geometry, lambda_alignment
+        self.monitor_geometry = monitor_geometry
+        self.prefix_supervision, self.final_supervision = prefix_supervision, final_supervision
 
     def forward(self, prediction, target):
-        alignment = self.alignment(prediction, target)
-        geometry = self.geometry(prediction, target)
-        total = self.lambda_geometry * geometry['geometry_total'] + self.lambda_alignment * alignment['total']
-        return {**alignment, **geometry, 'alignment_total': alignment['total'], 'total': total}
+        prefix = self.alignment(prediction, target) if self.prefix_supervision else None
+        final = self.final_alignment(prediction, target) if self.final_supervision else None
+        if prefix is None and final is None:
+            raise ValueError('at least one of prefix_supervision/final_supervision must be enabled')
+        alignment = final or prefix
+        if prefix is not None and final is not None:
+            alignment = {key: (prefix[key] + final[key]) / 2 for key in prefix}
+        if self.monitor_geometry and self.lambda_geometry > 0:
+            geometry = self.geometry(prediction, target)
+        elif self.monitor_geometry:
+            # LoGeR is frozen and satellite never writes to it: geometry is a
+            # diagnostic only and must not create a second training objective.
+            with torch.no_grad():
+                geometry = self.geometry(prediction, target)
+        else:
+            geometry = {'geometry_total': alignment['total'].detach() * 0}
+        total = self.lambda_alignment * alignment['total'] + self.lambda_geometry * geometry['geometry_total']
+        result = {**alignment, **geometry, 'alignment_total': alignment['total'], 'total': total}
+        if prefix is not None:
+            result['prefix_alignment_total'] = prefix['total']
+        if final is not None:
+            result['final_alignment_total'] = final['total']
+        return result
