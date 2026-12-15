@@ -65,7 +65,7 @@ def load_model(config, device, joint_checkpoint=None):
     del checkpoint, state
     if joint_checkpoint:
         state = torch.load(joint_checkpoint, map_location='cpu', weights_only=False)
-        load_satellite(model, state['satellite'])
+        load_joint(model, state.get('joint', state.get('satellite', {})))
     return model.to(device)
 
 def satellite_state(model):
@@ -74,6 +74,17 @@ def satellite_state(model):
 
 
 def load_satellite(model, state):
+    model.load_state_dict(state, strict=False)
+
+
+def joint_state(model):
+    """Store all trainable joint weights, without duplicating frozen base weights."""
+    trainable = {name for name, parameter in model.named_parameters() if parameter.requires_grad}
+    return {name: value.detach().cpu() for name, value in model.state_dict().items()
+            if name in trainable or name.startswith(SATELLITE_PREFIXES)}
+
+
+def load_joint(model, state):
     model.load_state_dict(state, strict=False)
 
 
@@ -218,7 +229,7 @@ def train(config, resume=None, smoke_steps=None):
     step, epoch, offset, best = 0, 0, 0, float('inf')
     state = torch.load(resume, map_location='cpu', weights_only=False) if resume else None
     if state:
-        load_satellite(model, state['satellite']); optimizer.load_state_dict(state['optimizer'])
+        load_joint(model, state.get('joint', state.get('satellite', {}))); optimizer.load_state_dict(state['optimizer'])
         scheduler.load_state_dict(state['scheduler'])
         step, epoch, offset, best = state['step'], state['epoch'], state['offset'], state['best']
     train_model = DistributedDataParallel(model, device_ids=[device.index] if device.type == 'cuda' else None,
@@ -305,7 +316,7 @@ def train(config, resume=None, smoke_steps=None):
                 (output / 'val' / f'rollout_{step:06d}.json').write_text(json.dumps(
                     {'step': step, 'protocol': config.get('validation_satellite_mode', 'full'),
                      'convergence': convergence, 'satellite_ablation': ablations}, indent=2))
-                checkpoint = dict(satellite=satellite_state(model), optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), step=step,
+                checkpoint = dict(joint=joint_state(model), optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), step=step,
                                   epoch=epoch, offset=offset, best=best, rank_rng=states, config=config, split=split,
                                   base_commit='e8dd1ef9d9')
                 torch.save(checkpoint, output / 'latest.pt.tmp')

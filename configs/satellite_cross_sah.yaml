@@ -42,7 +42,8 @@ lambda_point: 1.0
 lambda_point_3d: 0.2
 lambda_matching: 0.0
 lambda_geometry: 1.0
-lambda_alignment: 0.2
+# Experiment B: strengthen satellite alignment without changing geometry terms.
+lambda_alignment: 0.5
 sah_supervision: all
 sah_refine_steps: 4
 sah_refine_decay: 0.6

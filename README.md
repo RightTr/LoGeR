@@ -104,8 +104,9 @@ across the complete split. It records geographic/geometry metrics, per-window
 alignment/state traces and correct/wrong/shuffled-map comparisons. `footprint`
 validation uses a **GT-guided map ROI**, as in Terra3R; use `--satellite-mode full`
 for full-tile localization. Training writes `train.log`, atomic `status.json`,
-`val/rollout_*.json`, and resumable `latest.pt`/`best.pt` (all satellite parameters, optimizer,
-scheduler, per-rank RNG, epoch and sampler offset). Logs include throughput, timings, learning
+`val/rollout_*.json`, and resumable `latest.pt`/`best.pt` (all jointly trainable LoGeR and
+satellite parameters, optimizer, scheduler, per-rank RNG, epoch and sampler offset). Frozen
+DINO and geometry weights are restored from the base LoGeR checkpoint. Logs include throughput, timings, learning
 rate, gradient norm, Cross gates, per-update ratios, state RMS, process RAM/swap and GPU memory.
 
 Configure checkpoint and data paths in
