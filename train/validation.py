@@ -106,8 +106,8 @@ def main():
     device = torch.device(config['device'])
     split = load_split(config)
     dataset, loader, _ = make_loader(split['val'], config)
-    satellite_encoder = SatelliteEncoder(pretrained=True, tile_batch_size=int(config['tile_batch_size'])).to(device).eval()
     model = load_model(config, device, args.checkpoint).eval()
+    satellite_encoder = SatelliteEncoder(tile_batch_size=int(config['tile_batch_size'])).to(device).eval()
     criterion = build_criterion(config)
     results, traces = {}, {}
     for mode in ('correct', 'wrong', 'shuffled'):

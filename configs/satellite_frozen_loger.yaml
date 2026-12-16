@@ -21,8 +21,8 @@ offload_chunk_state: true
 detach_cross_uav_features: true
 detach_sah_camera_tokens: true
 
-# Satellite DINO remains frozen.  Every native DINO /14 patch is retained as a
-# spatial token, so the token count follows the satellite crop size.
+# Satellite tiles use the same frozen LoGeR DINOv2-L backbone as UAV frames.
+# Every native DINO /14 patch is retained as a spatial token.
 tile_batch_size: 1
 satellite_augmentation:
   mode: footprint

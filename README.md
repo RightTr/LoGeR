@@ -56,16 +56,16 @@ projection/PE, nine satellite update blocks, LoopMap-style chunk fusion and
 SAH from the first step. Both DINO encoders and all geometry decoders/heads
 remain frozen. Cross reads UAV features without writing UAV states.
 
-The frozen satellite DINOv2-L/14-Reg encoder samples its tile features directly
-at 28 px intervals. A prepared H×W crop produces `ceil(H/28) × ceil(W/28)`
-spatial tokens plus one view token. Overlapping tiles blend at common sample
-locations. Fourier positions use the visible center of each cell, including
-partial cells along the edges. Satellite tokens read UAV features after decoder
-indices 3, 7, ..., 35. Each 512D update includes satellite self-attention,
-cross attention and MLP. Across chunks, LoopMap fusion initializes the state as
+Satellite tiles and UAV frames share one frozen LoGeR DINOv2-L/14-Reg backbone.
+A prepared H×W crop produces `ceil(H/14) × ceil(W/14)` native spatial tokens
+plus one View token; overlapping tiles blend at common patch locations. Fourier
+positions use the visible center of each cell, including partial cells along the
+edges. Satellite tokens read UAV features after decoder indices 3, 7, ..., 35.
+Each 1024D update reuses frozen LoGeR Frame/Global blocks, with Satellite-only
+rank-32 QKV LoRA. Across chunks, LoopMap fusion initializes the state as
 `W_X S0 + W_Z S_previous + b`, initialized as `S0`. The X-VGGT-style SAH
-projects all per-frame Camera tokens from the final two decoder layers and the
-last two Satellite View Tokens to 512D, then uses a shared Transformer Refine4
+uses final-two-layer 2048D per-frame Camera tokens and one final 1024D Satellite
+View token, then applies a shared Transformer Refine4
 readout to predict gravity, yaw, scale and XY translation.
 
 Training uses 48-frame rollouts with a window/overlap curriculum from 12/3

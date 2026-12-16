@@ -1,4 +1,4 @@
-"""Encode full DOP images into overlap-merged frozen DINOv2-L patch maps."""
+"""Tile and merge satellite features from LoGeR's shared frozen DINO backbone."""
 
 from __future__ import annotations
 
@@ -11,11 +11,8 @@ from torch import Tensor, nn
 import torch.nn.functional as F
 from PIL import Image
 
-from .dinov2.hub.backbones import dinov2_vitl14_reg
-
-
 class SatelliteEncoder(nn.Module):
-    """Frozen DINOv2-L/14-Reg with tiled full-map inference and feathered blending."""
+    """Tiled full-map inference over a supplied frozen DINOv2-L/14-Reg."""
 
     patch_size = 14
     # Preserve the native DINOv2-L/14 lattice: one spatial token per 14x14 px
@@ -25,21 +22,11 @@ class SatelliteEncoder(nn.Module):
     tile_size = 518
     tile_stride = 28 * patch_size
 
-    def __init__(self, pretrained: bool = True, tile_batch_size: int = 4):
+    def __init__(self, tile_batch_size: int = 4):
         super().__init__()
-        self.backbone = dinov2_vitl14_reg(pretrained=pretrained)
-        del self.backbone.mask_token
         self.tile_batch_size = int(tile_batch_size)
         self.register_buffer("image_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("image_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
-        self.requires_grad_(False)
-        self.eval()
-
-    def train(self, mode: bool = True):
-        super().train(False)
-        self.backbone.eval()
-        return self
-
     @staticmethod
     def _starts(length: int, tile: int, stride: int) -> list[int]:
         if length <= tile:
@@ -51,18 +38,19 @@ class SatelliteEncoder(nn.Module):
         return starts
 
     @torch.no_grad()
-    def encode_path(self, path: str | Path, device: torch.device | str) -> Tensor:
+    def encode_path(self, path: str | Path, device: torch.device | str, backbone: nn.Module) -> Tensor:
         """Return [1,1024,ceil(H/14),ceil(W/14)] features in DOP coordinates."""
         device = torch.device(device)
         with Image.open(path) as source:
             rgb = np.asarray(source.convert("RGB"), dtype=np.uint8).copy()
         image = torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255)
-        return self.encode_image(image, device)
+        return self.encode_image(image, device, backbone)
 
     @torch.no_grad()
-    def encode_image(self, image: Tensor, device: torch.device | str) -> Tensor:
+    def encode_image(self, image: Tensor, device: torch.device | str, backbone: nn.Module) -> Tensor:
         """Encode a prepared RGB crop [3,H,W] in its own pixel coordinate frame."""
         device = torch.device(device)
+        backbone.eval()
         image = image.detach().float()
         patch = self.patch_size
         source_h, source_w = height, width = image.shape[-2:]
@@ -91,7 +79,7 @@ class SatelliteEncoder(nn.Module):
             batch_origins = origins[start:start + self.tile_batch_size]
             crops = torch.stack([image[:, y:y + th, x:x + tw] for y, x in batch_origins])
             crops = (crops.to(device, non_blocking=True) - self.image_mean) / self.image_std
-            encoded = self.backbone(crops, is_training=True)["x_norm_patchtokens"]
+            encoded = backbone(crops, is_training=True)["x_norm_patchtokens"]
             maps = encoded.transpose(1, 2).reshape(-1, self.embed_dim, rows, cols).float()
             for features, (y, x) in zip(maps, batch_origins):
                 ys, gy = axis(y, th, source_h)

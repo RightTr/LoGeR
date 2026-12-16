@@ -203,7 +203,8 @@ def forward(model, batch, satellite_encoder, dataset, device, config, dop_mode='
             donor = donor.convert('RGB').resize((image.shape[-1], image.shape[-2]))
             image = torch.from_numpy(np.array(donor, copy=True)).permute(2, 0, 1).float() / 255
     with torch.no_grad(), torch.autocast(device.type, enabled=False):
-        features = satellite_encoder.encode_image(image, device).float()
+        base_model = model.module if isinstance(model, DistributedDataParallel) else model
+        features = satellite_encoder.encode_image(image, device, base_model.uav_encoder.backbone).float()
     # Absolute poses and all GT geographic data stay outside model inputs.
     return model(batch['rgb'].to(device), satellite_features=features,
                  dop_size_hw=batch['dop_size_hw'].to(device), window_size=int(config['window_size']),
@@ -344,16 +345,11 @@ def train(config, resume=None, smoke_steps=None):
     train_ds, loader, sampler = make_loader(split['train'], config, True, rank, world)
     if rank == 0:
         val_ds, val_loader, _ = make_loader(split['val'], config)
-    # DINOv2's cache download is not multi-process safe: only rank 0 may
-    # create/update it, then the remaining ranks load the completed artifact.
-    if rank == 0:
-        satellite_encoder = SatelliteEncoder(pretrained=True, tile_batch_size=int(config['tile_batch_size'])).to(device).eval()
-    barrier()
-    if rank != 0:
-        satellite_encoder = SatelliteEncoder(pretrained=True, tile_batch_size=int(config['tile_batch_size'])).to(device).eval()
-    barrier()
     model = load_model(config, device).train()
     verify_trainable_parameters(model, bool(config.get('freeze_loger', False)))
+    # The tile wrapper owns no DINO parameters: satellite and UAV use this
+    # one already-loaded frozen LoGeR backbone.
+    satellite_encoder = SatelliteEncoder(tile_batch_size=int(config['tile_batch_size'])).to(device).eval()
     parameters = [p for p in model.parameters() if p.requires_grad]
     optimizer = build_optimizer(model, config)
     def learning_rate_factor(index):
