@@ -39,10 +39,14 @@ def prepare_satellite(sample, dop, options, generator):
         else:
             low, high = cameras.amin(0), cameras.amax(0)
         center = (low + high) / 2
-        max_side = int(options.get('max_side', 1036))
+        # DINO patch embedding requires /14-aligned crops. Clamp the requested
+        # upper bound downward so the final crop never exceeds it.
+        max_side = max(14, int(options.get('max_side', 1022)) // 14 * 14)
+        min_side = max(14, int(options.get('min_side', 252)) // 14 * 14)
+        min_side = min(min_side, max_side)
         jitter = int(options.get('jitter_patches', 0))
         sizes = ((high - low) * 1.2).ceil().long()
-        sizes = ((sizes + 13) // 14 * 14).clamp(min=min(518, max_side), max=max_side)
+        sizes = ((sizes + 13) // 14 * 14).clamp(min=min_side, max=max_side)
         if jitter:
             sizes += torch.randint(jitter + 1, (2,), generator=generator) * 14
         sizes = torch.minimum(sizes.clamp(max=max_side), torch.tensor([width, height]))

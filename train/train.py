@@ -44,7 +44,7 @@ def checkpoint_state(checkpoint, path):
 
 def load_model(config, device, joint_checkpoint=None):
     options = yaml.safe_load(Path(config['model_config']).read_text())['model'].copy()
-    options.pop('se3', None)
+    options.pop('se3', None)  # Forward-time LoGeR* merge control, not a constructor argument.
     options.update(satellite_enabled=True, cross_indices=config['cross_indices'],
                    offload_chunk_state=config.get('offload_chunk_state', False),
                    uav_encoder_batch_size=config.get('uav_encoder_batch_size', 8),
@@ -209,6 +209,7 @@ def forward(model, batch, satellite_encoder, dataset, device, config, dop_mode='
     return model(batch['rgb'].to(device), satellite_features=features,
                  dop_size_hw=batch['dop_size_hw'].to(device), window_size=int(config['window_size']),
                  overlap_size=int(config['overlap_size']),
+                 se3=bool(config.get('se3', False)),
                  detach_satellite_state=bool(config.get('detach_satellite_state', False)),
                  shuffle_satellite_tokens=(dop_mode == 'shuffled'), no_detach=True)
 

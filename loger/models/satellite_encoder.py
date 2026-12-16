@@ -19,8 +19,10 @@ class SatelliteEncoder(nn.Module):
     # patch.  Larger satellite inputs therefore produce more spatial tokens.
     token_stride = 14
     embed_dim = 1024
-    tile_size = 518
-    tile_stride = 28 * patch_size
+    # Keep a 1024px maximum while preserving the native /14 lattice:
+    # floor(1024 / 14) * 14 = 1022px. Keep every resulting patch token.
+    tile_size = 73 * patch_size
+    tile_stride = 37 * patch_size
 
     def __init__(self, tile_batch_size: int = 4):
         super().__init__()

@@ -839,6 +839,19 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 local_camera_qvec=maybe_detach(local_camera_qvec, no_detach=no_detach),
                 metric=maybe_detach(metric, no_detach=no_detach),
             )
+            # Match LoGeR*'s overlap-based SE(3) merge before any satellite
+            # canonicalization.  SAH and Prefix supervision must see the same
+            # chunk coordinates as the final merged trajectory.
+            # Sim(3) remains a separate experimental path and is merged after
+            # decoding; do not combine it with the online SE(3) path.
+            if se3 and not sim3 and all_predictions:
+                aligned_prediction = self._align_window_prediction_se3(
+                    all_predictions[-1], pred_dict, eff_overlap)
+            else:
+                aligned_prediction = pred_dict
+
+            geometry_points = aligned_prediction['points']
+            geometry_cameras = aligned_prediction['camera_poses']
             if localize:
                 # Keep each window prediction for online monitoring and final trajectory alignment.
                 # LoGeR has no VGGT camera token: pool each frame's spatial
@@ -852,7 +865,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                     raise RuntimeError("Satellite decoder did not produce a final View token")
                 sah = self.satellite_sah(camera_tokens, satellite_view, dop_size_hw)
                 phi = sah['phi']
-                canonical = canonicalize_geometry(points, camera_poses, reference=canonical_reference)
+                canonical = canonicalize_geometry(geometry_points, geometry_cameras, reference=canonical_reference)
                 canonical_reference = canonical
                 point_xyz = project_to_dop_3d(canonical['points'], phi)
                 satellite_windows.append(dict(
@@ -864,13 +877,13 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                     point_xyz=maybe_detach(point_xyz),
                     canonical_points=maybe_detach(canonical['points']),
                     canonical_cameras=maybe_detach(canonical['cameras']),
-                    camera_poses=maybe_detach(camera_poses),
+                    camera_poses=maybe_detach(geometry_cameras),
                     local_points=maybe_detach(local_points),
                     canonical_origin=maybe_detach(canonical['origin']),
                     canonical_rotation=maybe_detach(canonical['rotation']),
                     canonical_scale=maybe_detach(canonical['scale']),
                 ))
-            all_predictions.append(pred_dict)
+            all_predictions.append(aligned_prediction)
 
         # Merge windowed predictions
         # When reset is enabled but explicit Sim3/SE3 alignment is off, keep each reset block
@@ -882,7 +895,12 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 allow_scale=True, 
                 scale_mode=sim3_scale_mode,
             )
-        elif se3 or align_on_resets_without_explicit_pose:
+        elif se3:
+            # Windows were already aligned before SAH above. Only de-duplicate
+            # overlap frames here; do not estimate a second transform.
+            merged = self._merge_windowed_predictions(all_predictions, eff_window_size, eff_overlap)
+            merged["alignment_mode"] = "se3"
+        elif align_on_resets_without_explicit_pose:
             merged = self._merge_windowed_predictions_sim3(
                 all_predictions, 
                 allow_scale=False,
@@ -899,6 +917,47 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             merged["satellite_windows"] = satellite_windows
             merged["satellite_final_phi"] = satellite_windows[-1]["phi"]
         return merged
+
+    @staticmethod
+    def _align_window_prediction_se3(previous: dict, current: dict, overlap: int) -> dict:
+        """Map one raw chunk into the preceding already-aligned chunk frame.
+
+        This is the LoGeR* overlap-camera SE(3) merge, applied before SAH so
+        geographic alignment and final trajectory assembly share coordinates.
+        """
+        previous_cameras = previous.get("camera_poses")
+        cameras = current.get("camera_poses")
+        if overlap <= 0 or previous_cameras is None or cameras is None:
+            return current
+
+        previous_pose = previous_cameras[:, max(previous_cameras.shape[1] - overlap, 0)]
+        current_pose = cameras[:, 0]
+        rotation = previous_pose[:, :3, :3] @ current_pose[:, :3, :3].transpose(-1, -2)
+        translation = previous_pose[:, :3, 3] - (rotation @ current_pose[:, :3, 3, None]).squeeze(-1)
+
+        aligned = current.copy()
+        aligned_cameras = cameras.clone()
+        aligned_cameras[..., :3, :3] = rotation[:, None] @ cameras[..., :3, :3]
+        aligned_cameras[..., :3, 3] = (
+            rotation[:, None] @ cameras[..., :3, 3, None]).squeeze(-1) + translation[:, None]
+        aligned["camera_poses"] = aligned_cameras
+
+        local_cameras = current.get("local_camera_poses")
+        if local_cameras is not None:
+            aligned_local_cameras = local_cameras.clone()
+            aligned_local_cameras[..., :3, :3] = rotation[:, None] @ local_cameras[..., :3, :3]
+            aligned_local_cameras[..., :3, 3] = (
+                rotation[:, None] @ local_cameras[..., :3, 3, None]).squeeze(-1) + translation[:, None]
+            aligned["local_camera_poses"] = aligned_local_cameras
+
+        local_points = current.get("local_points")
+        if local_points is not None:
+            aligned["points"] = torch.einsum(
+                "bnij,bnhwj->bnhwi", aligned_cameras, homogenize_points(local_points))[..., :3]
+        elif current.get("points") is not None:
+            aligned["points"] = torch.einsum("bij,bnhwj->bnhwi", rotation, current["points"])
+            aligned["points"] = aligned["points"] + translation[:, None, None, None]
+        return aligned
 
     def _merge_windowed_predictions(self, all_predictions, window_size, overlap_size):
         """

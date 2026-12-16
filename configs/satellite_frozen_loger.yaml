@@ -26,20 +26,28 @@ detach_sah_camera_tokens: true
 tile_batch_size: 1
 satellite_augmentation:
   mode: footprint
-  max_side: 1036
+  # Adaptive physical ROI range; both sides are divisible by DINO's 14px patch.
+  # Small trajectories may use the 252px minimum, while large footprints grow
+  # up to the 1022px cap.
+  min_side: 252
+  # Largest /14-aligned side not exceeding the requested 1024px maximum.
+  max_side: 1022
   jitter_patches: 8
   resize_range: [0.5, 1.0]
 validation_satellite_mode: footprint
 
-# Train recurrent satellite state from step 1; a 24-frame sequence produces
-# multiple 8-frame chunks.  Every chunk is supervised against its full
+# Train recurrent satellite state from step 1; a 48-frame sequence produces
+# multiple 12-frame chunks. Every chunk is supervised against its full
 # de-duplicated trajectory prefix, not only its local window.
 image_size: [252, 448]
-sequence_length: 24
-min_sequence_length: 24
+sequence_length: 48
+min_sequence_length: 48
 source_sequence_length: 96
-window_size: 8
+window_size: 12
 overlap_size: 2
+# Original LoGeR* overlap-camera merge. It is applied before SAH/Prefix loss,
+# so satellite supervision and final trajectory use the same chunk frame.
+se3: true
 temporal_sampling:
   stride_range: [1, 1]
   validation_stride: 1
