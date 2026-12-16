@@ -105,7 +105,7 @@ class SatelliteCrossBlock(nn.Module):
         satellite_tokens = self._self_attention(satellite_tokens, satellite_positions, frame_block)
         before_cross = satellite_tokens
         satellite_tokens = self._cross_attention(satellite_tokens, uav_tokens, global_block)
-        satellite_tokens = self._mlp(satellite_tokens, global_block)
         ratio = (satellite_tokens - before_cross).detach().float().norm()
         ratio = ratio / before_cross.detach().float().norm().clamp_min(1e-8)
+        satellite_tokens = self._mlp(satellite_tokens, global_block)
         return satellite_tokens, ratio

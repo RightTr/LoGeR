@@ -62,9 +62,20 @@ def load_model(config, device, joint_checkpoint=None):
     model = Pi3(**options)
     checkpoint = torch.load(base_path, map_location='cpu', weights_only=True, mmap=True)
     state = checkpoint_state(checkpoint, base_path)
-    # Load the pretrained LoGeR only; Cross/PE/SAH keep their fresh initialization.
-    model.load_state_dict({key: value for key, value in state.items()
-                           if not key.startswith(SATELLITE_PREFIXES)}, strict=False)
+    # Satellite modules are intentionally new. Every other model tensor must
+    # come from the LoGeR checkpoint before the backbone is frozen.
+    base_state = {key: value for key, value in state.items()
+                  if not key.startswith(SATELLITE_PREFIXES)}
+    incompatible = model.load_state_dict(base_state, strict=False)
+    missing_base = [key for key in incompatible.missing_keys
+                    if not key.startswith(SATELLITE_PREFIXES)]
+    if missing_base or incompatible.unexpected_keys:
+        details = []
+        if missing_base:
+            details.append(f'missing LoGeR keys: {missing_base[:8]}')
+        if incompatible.unexpected_keys:
+            details.append(f'unexpected checkpoint keys: {incompatible.unexpected_keys[:8]}')
+        raise RuntimeError(f'Incomplete LoGeR checkpoint load from {base_path}: ' + '; '.join(details))
     del checkpoint, state
     if joint_checkpoint:
         state = torch.load(joint_checkpoint, map_location='cpu', weights_only=False)

@@ -72,7 +72,7 @@ def validation_indices(size, count):
 
 def summarize(records, skipped=0):
     if not records:
-        raise RuntimeError(f'No valid validation sequences for {dop_mode}')
+        raise RuntimeError(f'No valid validation sequences (skipped={skipped})')
     result = {k: sum(row[k] for row in records) / len(records) for k in records[0]}
     result['skipped_sequences'] = skipped
     for metric, count_key in (('camera_xy_rmse_m', 'camera_count'),
