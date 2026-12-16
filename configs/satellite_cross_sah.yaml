@@ -7,7 +7,7 @@ data_root: null
 device: cuda:0
 seed: 42
 cross_indices: [3, 7, 11, 15, 19, 23, 27, 31, 35]
-# Dynamic satellite tokens, 28 px stride over frozen DINO /14 features.
+# One spatial token per native DINOv2 /14 patch; token count follows crop size.
 satellite_dim: 512
 uav_encoder_batch_size: 8
 alignment_point_stride: 4

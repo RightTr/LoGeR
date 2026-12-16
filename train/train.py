@@ -26,6 +26,22 @@ from train.validation import evaluate, summarize, validation_indices
 
 SATELLITE_PREFIXES = ('satellite_embedding.', 'satellite_cross.', 'satellite_fusion.', 'satellite_sah.')
 
+
+def checkpoint_state(checkpoint, path):
+    """Accept raw LoGeR weights and the common model/state_dict wrappers."""
+    for key in ('model_state_dict', 'state_dict', 'model'):
+        if key in checkpoint:
+            checkpoint = checkpoint[key]
+            break
+    if not isinstance(checkpoint, dict):
+        raise ValueError(f'{path} does not contain a model state dictionary')
+    state = {key.removeprefix('module.'): value for key, value in checkpoint.items()
+             if isinstance(value, torch.Tensor)}
+    if not state:
+        raise ValueError(f'{path} does not contain tensor model weights')
+    return state
+
+
 def load_model(config, device, joint_checkpoint=None):
     options = yaml.safe_load(Path(config['model_config']).read_text())['model'].copy()
     options.pop('se3', None)
@@ -45,8 +61,7 @@ def load_model(config, device, joint_checkpoint=None):
     base_path = Path(config['loger_checkpoint'])
     model = Pi3(**options)
     checkpoint = torch.load(base_path, map_location='cpu', weights_only=True, mmap=True)
-    state = {key.removeprefix('module.'): value for key, value in
-             checkpoint.get('model_state_dict', checkpoint).items()}
+    state = checkpoint_state(checkpoint, base_path)
     # Load the pretrained LoGeR only; Cross/PE/SAH keep their fresh initialization.
     model.load_state_dict({key: value for key, value in state.items()
                            if not key.startswith(SATELLITE_PREFIXES)}, strict=False)
@@ -55,6 +70,18 @@ def load_model(config, device, joint_checkpoint=None):
         state = torch.load(joint_checkpoint, map_location='cpu', weights_only=False)
         load_joint(model, state.get('joint', state.get('satellite', {})))
     return model.to(device)
+
+
+def verify_trainable_parameters(model, freeze_loger):
+    """Fail early if a satellite-only run accidentally unfreezes LoGeR."""
+    if not freeze_loger:
+        return
+    trainable = [name for name, parameter in model.named_parameters() if parameter.requires_grad]
+    unexpected = [name for name in trainable if not name.startswith('satellite_')]
+    if unexpected:
+        raise RuntimeError(f'freeze_loger=true left LoGeR parameters trainable: {unexpected[:3]}')
+    if not trainable:
+        raise RuntimeError('freeze_loger=true left no satellite parameters trainable')
 
 def joint_state(model):
     """Store all trainable joint weights, without duplicating frozen base weights."""
@@ -316,6 +343,7 @@ def train(config, resume=None, smoke_steps=None):
         satellite_encoder = SatelliteEncoder(pretrained=True, tile_batch_size=int(config['tile_batch_size'])).to(device).eval()
     barrier()
     model = load_model(config, device).train()
+    verify_trainable_parameters(model, bool(config.get('freeze_loger', False)))
     parameters = [p for p in model.parameters() if p.requires_grad]
     optimizer = build_optimizer(model, config)
     def learning_rate_factor(index):

@@ -18,7 +18,9 @@ class SatelliteEncoder(nn.Module):
     """Frozen DINOv2-L/14-Reg with tiled full-map inference and feathered blending."""
 
     patch_size = 14
-    token_stride = 28
+    # Preserve the native DINOv2-L/14 lattice: one spatial token per 14x14 px
+    # patch.  Larger satellite inputs therefore produce more spatial tokens.
+    token_stride = 14
     embed_dim = 1024
     tile_size = 518
     tile_stride = 28 * patch_size
@@ -50,7 +52,7 @@ class SatelliteEncoder(nn.Module):
 
     @torch.no_grad()
     def encode_path(self, path: str | Path, device: torch.device | str) -> Tensor:
-        """Return [1,1024,ceil(H/28),ceil(W/28)] features merged in original DOP coordinates."""
+        """Return [1,1024,ceil(H/14),ceil(W/14)] features in DOP coordinates."""
         device = torch.device(device)
         with Image.open(path) as source:
             rgb = np.asarray(source.convert("RGB"), dtype=np.uint8).copy()
@@ -104,7 +106,7 @@ class SatelliteEncoder(nn.Module):
 
 
 def satellite_position_encoding(size_hw, grid_hw, frequencies):
-    """Fourier PE at each patch's visible pixel center, in row-major order."""
+    """Fourier PE at each native 14px patch center, in row-major order."""
     hw = torch.as_tensor(size_hw, device=frequencies.device, dtype=torch.float32).reshape(-1, 2)
     rows, cols = grid_hw
 
@@ -123,7 +125,7 @@ def satellite_position_encoding(size_hw, grid_hw, frequencies):
 
 
 class SatelliteTokenEmbedding(nn.Module):
-    """Trainable Terra3R-style PE and projection, separate from the frozen backbone."""
+    """One View token plus one spatial token for every native DINO /14 patch."""
     def __init__(self, in_dim=1024, dim=1024):
         super().__init__()
         self.position_projection = nn.Linear(32, in_dim)
