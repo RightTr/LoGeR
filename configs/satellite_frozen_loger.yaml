@@ -31,12 +31,12 @@ satellite_augmentation:
   resize_range: [0.5, 1.0]
 validation_satellite_mode: footprint
 
-# Train recurrent satellite state from step 1; a 48-frame sequence produces
+# Train recurrent satellite state from step 1; a 24-frame sequence produces
 # multiple 8-frame chunks.  Every chunk is supervised against its full
 # de-duplicated trajectory prefix, not only its local window.
 image_size: [252, 448]
-sequence_length: 48
-min_sequence_length: 48
+sequence_length: 24
+min_sequence_length: 24
 source_sequence_length: 96
 window_size: 8
 overlap_size: 2
@@ -79,7 +79,6 @@ grad_clip: 1.0
 warmup: 1000
 decoder_gradient_checkpointing: false
 ttt_gradient_checkpointing: false
-satellite_gradient_checkpointing: true
 
 steps: 15000
 log_every: 10

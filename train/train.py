@@ -55,7 +55,6 @@ def load_model(config, device, joint_checkpoint=None):
                    sah_transformer_depth=config.get('sah_transformer_depth', 2),
                    sah_mlp_ratio=config.get('sah_mlp_ratio', 4.),
                    ttt_gradient_checkpointing=config.get('ttt_gradient_checkpointing'),
-                   satellite_gradient_checkpointing=config.get('satellite_gradient_checkpointing', True),
                    freeze_loger=bool(config.get('freeze_loger', False)))
     options.update(detach_cross_uav_features=config.get('detach_cross_uav_features', False),
                    detach_sah_camera_tokens=config.get('detach_sah_camera_tokens', False))

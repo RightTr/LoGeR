@@ -124,6 +124,16 @@ def satellite_position_encoding(size_hw, grid_hw, frequencies):
     return torch.cat((x_angles.sin(), x_angles.cos(), y_angles.sin(), y_angles.cos()), -1)
 
 
+def satellite_rope_positions(features):
+    """RoPE coordinates for one View token and a native DINO /14 patch grid."""
+    batch, _, rows, cols = features.shape
+    y = torch.arange(1, rows + 1, device=features.device)
+    x = torch.arange(1, cols + 1, device=features.device)
+    spatial = torch.cartesian_prod(y, x).view(1, rows * cols, 2).expand(batch, -1, -1)
+    view = torch.zeros(batch, 1, 2, dtype=spatial.dtype, device=features.device)
+    return torch.cat((view, spatial), dim=1)
+
+
 class SatelliteTokenEmbedding(nn.Module):
     """One View token plus one spatial token for every native DINO /14 patch."""
     dim = 1024
@@ -145,4 +155,5 @@ class SatelliteTokenEmbedding(nn.Module):
         fourier = satellite_position_encoding(dop_size_hw, features.shape[-2:], self.frequencies)
         position = self.position_projection(fourier.to(self.position_projection.weight.dtype))
         spatial = self.projection(tokens + position.to(tokens.dtype))
-        return torch.cat((self.view_token.view(1, 1, -1).expand(features.shape[0], -1, -1), spatial), 1)
+        tokens = torch.cat((self.view_token.view(1, 1, -1).expand(features.shape[0], -1, -1), spatial), 1)
+        return tokens, satellite_rope_positions(features)

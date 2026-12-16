@@ -77,7 +77,6 @@ grad_clip: 1.0
 offload_chunk_state: true
 decoder_gradient_checkpointing: true
 ttt_gradient_checkpointing: true
-satellite_gradient_checkpointing: true
 steps: 80000
 log_every: 10
 validate_every: 100

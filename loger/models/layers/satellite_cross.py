@@ -36,7 +36,7 @@ class SatelliteCrossBlock(nn.Module):
 
     The frame block supplies satellite self-attention and MLP. The following
     global block supplies satellite-query/UAV-key-value attention and MLP.
-    Only the two LoRA projections below are trainable inside this block.
+    Only the two Satellite-only QKV LoRA projections below are trainable.
     """
 
     dim = 1024
@@ -47,10 +47,11 @@ class SatelliteCrossBlock(nn.Module):
         self.dim = 1024
         self.heads = 16
         self.head_dim = self.dim // self.heads
-        # Frame self-attention adapts all Q/K/V. Cross-attention adapts only
-        # satellite Q: UAV K/V remain the exact frozen LoGeR projections.
+        # Frame and cross attention each receive their own full QKV LoRA.
+        # The Global LoRA is evaluated only by Satellite Cross; the native UAV
+        # Global self-attention still calls the frozen base block unchanged.
         self.frame_qkv_lora = LoRAProjection(self.dim, 3 * self.dim, lora_rank, lora_alpha)
-        self.global_q_lora = LoRAProjection(self.dim, self.dim, lora_rank, lora_alpha)
+        self.global_qkv_lora = LoRAProjection(self.dim, 3 * self.dim, lora_rank, lora_alpha)
 
     def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
         batch, count, _ = x.shape
@@ -64,23 +65,30 @@ class SatelliteCrossBlock(nn.Module):
     def _normalise_qk(attention, q: torch.Tensor, k: torch.Tensor, value: torch.Tensor):
         return attention.q_norm(q).to(value.dtype), attention.k_norm(k).to(value.dtype)
 
-    def _self_attention(self, tokens: torch.Tensor, block) -> torch.Tensor:
+    def _self_attention(self, tokens: torch.Tensor, positions: torch.Tensor, block) -> torch.Tensor:
         """Frozen frame attention plus its satellite-only QKV LoRA increment."""
         normed = block.norm1(tokens)
         qkv = block.attn.qkv(normed) + self.frame_qkv_lora(normed)
         q, k, value = qkv.chunk(3, dim=-1)
         q, k, value = self._split_heads(q), self._split_heads(k), self._split_heads(value)
         q, k = self._normalise_qk(block.attn, q, k, value)
+        # Satellite has its own native /14 patch lattice. The frame RoPE is
+        # shared with LoGeR, but evaluated at these satellite coordinates.
+        if block.attn.rope is not None:
+            q, k = block.attn.rope(q, positions), block.attn.rope(k, positions)
         update = F.scaled_dot_product_attention(q, k, value, dropout_p=0.)
         update = self._project(block.attn, update.transpose(1, 2).reshape_as(tokens))
-        return tokens + block.ls1(update)
+        return self._mlp(tokens + block.ls1(update), block)
 
     def _cross_attention(self, satellite: torch.Tensor, uav: torch.Tensor, block) -> torch.Tensor:
-        """Satellite Q reads frozen Global-block K/V from UAV; UAV stays untouched."""
+        """Satellite Q reads Satellite-Cross-adapted Global K/V from UAV."""
         satellite_normed = block.norm1(satellite)
-        q = block.attn.qkv(satellite_normed)[..., :self.dim] + self.global_q_lora(satellite_normed)
-        # No LoRA here: these are the original frozen UAV K/V projections.
-        uav_qkv = block.attn.qkv(block.norm1(uav))
+        satellite_qkv = block.attn.qkv(satellite_normed) + self.global_qkv_lora(satellite_normed)
+        q = satellite_qkv[..., :self.dim]
+        # This LoRA is local to Satellite Cross. UAV Global self-attention
+        # never calls it, so its original K/V behaviour is preserved.
+        uav_normed = block.norm1(uav)
+        uav_qkv = block.attn.qkv(uav_normed) + self.global_qkv_lora(uav_normed)
         k, value = uav_qkv[..., self.dim:2 * self.dim], uav_qkv[..., 2 * self.dim:]
         q, k, value = self._split_heads(q), self._split_heads(k), self._split_heads(value)
         q, k = self._normalise_qk(block.attn, q, k, value)
@@ -92,8 +100,9 @@ class SatelliteCrossBlock(nn.Module):
     def _mlp(tokens: torch.Tensor, block) -> torch.Tensor:
         return tokens + block.ls2(block.mlp(block.norm2(tokens)))
 
-    def forward(self, satellite_tokens: torch.Tensor, uav_tokens: torch.Tensor, frame_block, global_block):
-        satellite_tokens = self._self_attention(satellite_tokens, frame_block)
+    def forward(self, satellite_tokens: torch.Tensor, satellite_positions: torch.Tensor,
+                uav_tokens: torch.Tensor, frame_block, global_block):
+        satellite_tokens = self._self_attention(satellite_tokens, satellite_positions, frame_block)
         before_cross = satellite_tokens
         satellite_tokens = self._cross_attention(satellite_tokens, uav_tokens, global_block)
         satellite_tokens = self._mlp(satellite_tokens, global_block)

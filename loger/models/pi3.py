@@ -50,7 +50,6 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             sah_refine_steps: int = 4,
             sah_transformer_depth: int = 2,
             sah_mlp_ratio: float = 4.,
-            satellite_gradient_checkpointing: bool = True,
             freeze_loger: bool = False,
             detach_cross_uav_features: bool = False,
             detach_sah_camera_tokens: bool = False,
@@ -76,7 +75,6 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         self.ttt_insert_after = parsed_ttt_insert_after
         self.attn_insert_after = parsed_attn_insert_after
         self.detach_swa_history = False
-        self.satellite_gradient_checkpointing = bool(satellite_gradient_checkpointing)
         self.initialize_swa_from_global = True
         self.uav_encoder = UAVEncoder(pretrained=False)
         self.patch_size = 14
@@ -380,12 +378,12 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
 
     def decode(self, hidden, N, H, W, ttt_dict: Optional[dict] = None, window_size: Optional[int] = None, overlap_size: Optional[int] = None,
                turn_off_ttt=False, turn_off_swa=False,
-               satellite_state=None, cross_ratios=None):
+               satellite_state=None, satellite_positions=None, cross_ratios=None):
         BN, hw, _ = hidden.shape
         B = BN // N
 
         final_output = []
-        satellite_view_outputs = []
+        final_satellite_view = None
         
         hidden = hidden.reshape(B*N, hw, -1)
 
@@ -535,16 +533,19 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 uav_readout = hidden.reshape(B, N * hw, -1)
                 if self.detach_cross_uav_features:
                     uav_readout = uav_readout.detach()
-                if self.training and self.satellite_gradient_checkpointing:
-                    satellite_state, cross_ratio = torch.utils.checkpoint.checkpoint(
-                        lambda satellite, uav: cross(satellite, uav, frame_block, global_block),
-                        satellite_state, uav_readout, use_reentrant=False)
-                else:
-                    satellite_state, cross_ratio = cross(satellite_state, uav_readout, frame_block, global_block)
+                # Keep adapter activations for backward. Checkpointing this
+                # closure is unsafe because its decoder-block references vary
+                # on every pass through the enclosing decoder loop.
+                if satellite_positions is None:
+                    raise RuntimeError("Satellite Frame attention requires native patch-grid RoPE coordinates")
+                satellite_state, cross_ratio = cross(
+                    satellite_state, satellite_positions, uav_readout, frame_block, global_block)
                 if cross_ratios is not None:
                     cross_ratios.append(cross_ratio)
-                if stage >= len(self.satellite_cross) - 2:
-                    satellite_view_outputs.append(satellite_state[:, 0])
+                # Unlike ground camera tokens, satellite has exactly one view.
+                # SAH reads the final state of that one View token only.
+                if stage == len(self.satellite_cross) - 1:
+                    final_satellite_view = satellite_state[:, 0]
 
             if i+1 in [len(self.decoder)-1, len(self.decoder)]:
                 final_output.append(hidden.reshape(B*N, hw, -1))
@@ -569,7 +570,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             avg_attn_gate_scale,
             gate_scales,
             final_output,
-            satellite_view_outputs,
+            final_satellite_view,
             satellite_state,
         )
     
@@ -619,10 +620,11 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         B, N, C, H, W = imgs.shape
         patch_h, patch_w = H // 14, W // 14
 
-        satellite_base = None
+        satellite_base = satellite_positions = None
         if localize:
             satellite_features = satellite_features.to(self.image_mean.device, non_blocking=True)
-            satellite_base = self.satellite_embedding(satellite_features, dop_size_hw, shuffle_satellite_tokens)
+            satellite_base, satellite_positions = self.satellite_embedding(
+                satellite_features, dop_size_hw, shuffle_satellite_tokens)
         # --- Unified Windowed Inference ---
         if window_size <= 0 or window_size >= N:
             windows = [(0, N)]
@@ -732,7 +734,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                         "ttt": ttt_state,
                         "attn": attn_state,
                     }
-                hidden, pos, ttt_output_info, decode_avg_gate_scale, decode_avg_attn_gate_scale, _decode_gate_scales, decoder_last_two, satellite_last_two, satellite_state = decode(
+                hidden, pos, ttt_output_info, decode_avg_gate_scale, decode_avg_attn_gate_scale, _decode_gate_scales, decoder_last_two, satellite_view, satellite_state = decode(
                     hidden_input, Nw, H, W,
                     ttt_dict=ttt_dict,
                     window_size=window_size,
@@ -740,6 +742,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                     turn_off_ttt=turn_off_ttt,
                     turn_off_swa=turn_off_swa,
                     satellite_state=satellite_state,
+                    satellite_positions=satellite_positions,
                 )
                 if decode_avg_gate_scale is not None:
                     all_gate_scales.append(decode_avg_gate_scale.detach().cpu())
@@ -845,7 +848,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 camera_tokens = torch.cat(camera_tokens, dim=-1)
                 if self.detach_sah_camera_tokens:
                     camera_tokens = camera_tokens.detach()
-                satellite_view = torch.cat(satellite_last_two, dim=-1)
+                if satellite_view is None:
+                    raise RuntimeError("Satellite decoder did not produce a final View token")
                 sah = self.satellite_sah(camera_tokens, satellite_view, dop_size_hw)
                 phi = sah['phi']
                 canonical = canonicalize_geometry(points, camera_poses, reference=canonical_reference)
