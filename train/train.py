@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import random
-import shutil
+import fcntl
 import math
 import time
 
@@ -22,7 +22,7 @@ from loger.models.pi3 import Pi3
 from loger.models.layers.sah import DOP_PIXEL_UNIT
 from loger.models.satellite_encoder import SatelliteEncoder
 from train.loss import JointLoss
-from train.validation import evaluate
+from train.validation import evaluate, summarize, validation_indices
 
 SATELLITE_PREFIXES = ('satellite_embedding.', 'satellite_cross.', 'satellite_fusion.', 'satellite_sah.')
 
@@ -30,7 +30,9 @@ def load_model(config, device, joint_checkpoint=None):
     options = yaml.safe_load(Path(config['model_config']).read_text())['model'].copy()
     options.pop('se3', None)
     options.update(satellite_enabled=True, cross_indices=config['cross_indices'],
-                   satellite_grid=config['satellite_grid'], satellite_dim=config['satellite_dim'],
+                   offload_chunk_state=config.get('offload_chunk_state', False),
+                   uav_encoder_batch_size=config.get('uav_encoder_batch_size', 8),
+                   satellite_dim=config['satellite_dim'],
                    satellite_heads=config['satellite_heads'], sah_refine_steps=config.get('sah_refine_steps', 4),
                    decoder_gradient_checkpointing=config.get('decoder_gradient_checkpointing', False),
                    sah_heads=config.get('sah_heads', 8), sah_transformer_depth=config.get('sah_transformer_depth', 2),
@@ -95,12 +97,22 @@ def build_optimizer(model, config):
                 groups.append(dict(name=name + ('_decay' if decay else '_no_decay'), params=selected,
                                    lr=float(config[f'{name}_lr']),
                                    weight_decay=float(config['weight_decay']) if decay else 0.))
-    return torch.optim.AdamW(groups)
+    return torch.optim.AdamW(groups, foreach=False)
+
+
+def move_adam_moments(optimizer, device):
+    """Keep Adam step counters on CPU and move only the two FP32 moment buffers."""
+    for state in optimizer.state.values():
+        for name in ('exp_avg', 'exp_avg_sq'):
+            state[name] = state[name].to(device, non_blocking=device.type == 'cuda')
+
 
 
 def build_criterion(config):
     return JointLoss(config['lambda_camera'], config['lambda_point'], config['lambda_point_3d'],
                      config.get('lambda_geometry', 1.), config.get('lambda_alignment', .5),
+                     alignment_point_stride=config.get('alignment_point_stride', 4),
+                     scale_estimation_stride=config.get('scale_estimation_stride', 4),
                      sah_refine_decay=config.get('sah_refine_decay', .6),
                      monitor_geometry=config.get('monitor_geometry', True),
                      geometry_loss_mode=config.get('geometry_loss_mode', 'native_loger'),
@@ -192,6 +204,19 @@ def reduce_metrics(losses, world):
     return result
 
 
+def save_checkpoint(output, checkpoint, improved):
+    """Publish one new file atomically. A best link survives replacement of latest."""
+    latest = output / 'latest.pt'
+    temp = output / 'latest.pt.tmp'
+    torch.save(checkpoint, temp)
+    os.replace(temp, latest)
+    if improved:
+        link = output / 'best.pt.tmp'
+        link.unlink(missing_ok=True)
+        os.link(latest, link)
+        os.replace(link, output / 'best.pt')
+
+
 def write_log(output, split, record):
     """Append compact, machine-readable records; details live in val/ files."""
     with (Path(output) / f'{split}.log').open('a') as file:
@@ -239,7 +264,7 @@ def format_record(split, record):
         fields.extend((f'lr={record["lr"]:.2e}', f'grad={record["grad_norm"]:.2f}',
                        f'seq/s={record["sequences_per_second"]:.2f}'))
         fields.append(f'chunk={record["chunk_size"]}/{record["overlap_size"]}')
-    else:
+    elif 'wrong_camera_xy_rmse_m' in record:
         fields.extend((f'wrong={record["wrong_camera_xy_rmse_m"]:.2f}m',
                        f'shuffled={record["shuffled_camera_xy_rmse_m"]:.2f}m'))
     return ' '.join(fields)
@@ -264,12 +289,17 @@ def train(config, resume=None, smoke_steps=None):
     if world > 1:
         dist.init_process_group('nccl' if device.type == 'cuda' else 'gloo', timeout=timedelta(hours=2))
     def barrier():
-        if world > 1: dist.barrier()
+        if world > 1:
+            dist.barrier(device_ids=[device.index] if device.type == 'cuda' else None)
     seed = int(config['seed'])
     random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     output = Path(config['output'])
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
+        run_lock = (output / '.train.lock').open('a')
+        fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not resume and (output / 'latest.pt').exists():
+            raise FileExistsError(f'{output} already has a checkpoint. Resume or choose a fresh output.')
         if not resume:
             (output / 'config.yaml').write_text(yaml.safe_dump(config))
     barrier()
@@ -308,13 +338,22 @@ def train(config, resume=None, smoke_steps=None):
                     moments['exp_avg_sq'][6:8].mul_(DOP_PIXEL_UNIT ** 2)
         scheduler.load_state_dict(state['scheduler'])
         step, epoch, offset, best = state['step'], state['epoch'], state['offset'], state['best']
+    # Old optimizers include these compatibility-only tensors. Keep their slots
+    # but exclude them from DDP, since TTT.forward only uses to_qkv.
+    for layer in model.ttt_layers or ():
+        layer.to_qkv_stack.requires_grad_(False)
+    offload = config.get('offload_chunk_state', False) and device.type == 'cuda'
+    if offload:
+        move_adam_moments(optimizer, torch.device('cpu'))
     train_model = DistributedDataParallel(model, device_ids=[device.index] if device.type == 'cuda' else None,
-                                         broadcast_buffers=False) if world > 1 else model
+                                         broadcast_buffers=False, gradient_as_bucket_view=True) if world > 1 else model
     sampler.set_epoch(epoch)
     train_ds.set_epoch(epoch)
     iterator = iter(loader)
     for _ in range(offset): next(iterator)
-    if state: restore_rng(state['rank_rng'][rank])
+    if state:
+        restore_rng(state['rank_rng'][rank])
+        del state, joint
     else:
         random.seed(seed + rank); np.random.seed(seed + rank); torch.manual_seed(seed + rank)
     stop = step + smoke_steps if smoke_steps is not None else int(config['steps'])
@@ -344,7 +383,12 @@ def train(config, resume=None, smoke_steps=None):
                 raise RuntimeError('10 consecutive invalid updates; see skipped_rank*.log')
             continue
         consecutive_skips = 0
+        del prediction
+        if offload:
+            move_adam_moments(optimizer, device)
         optimizer.step()
+        if offload:
+            move_adam_moments(optimizer, torch.device('cpu'))
         step += 1
         scheduler.step()
         log_step = step % int(config['log_every']) == 0 or step == 1
@@ -355,25 +399,54 @@ def train(config, resume=None, smoke_steps=None):
             record = train_record(step, metrics, optimizer, float(grad),
                                   (step - last_step) * world / (now - last_time), model, current)
             last_time, last_step = now, step
+            if device.type == 'cuda':
+                record['peak_allocated_gib'] = torch.cuda.max_memory_allocated(device) / 2**30
+                torch.cuda.reset_peak_memory_stats(device)
             write_log(output, 'train', record)
             print(format_record('train', record), flush=True)
-        validate = step % int(config['validate_every']) == 0 or step == stop
-        if validate:
+        del losses, batch
+        full = step % int(config.get('full_validate_every', 500)) == 0 or step == stop
+        ablate = config.get('validate_satellite_ablation', True) and step % int(config.get('ablation_every', 500)) == 0
+        long_every = config.get('long_validate_every', 0)
+        long_eval = long_every and step % long_every == 0
+        if full or ablate or long_eval or step % int(config['validate_every']) == 0:
+            optimizer.zero_grad(set_to_none=True)
             if rank == 0:
-                val = evaluate(model, val_loader, satellite_encoder, device, current, criterion,
-                               max_steps=1 if smoke_steps is not None else None)
+                # Hold the validation window fixed throughout the training curriculum.
+                limit = 1 if smoke_steps is not None else int(config['val_steps'] if full else config.get('quick_val_steps', 4))
+                ids = validation_indices(len(val_ds), limit or len(val_ds))
+                rows = {}
+                val = evaluate(model, val_loader, satellite_encoder, device, config, criterion,
+                               indices=ids, rows=rows)
                 convergence = model._satellite_validation_traces
-                ablations = {}
-                if config.get('validate_satellite_ablation', True):
-                    for mode in ('correct', 'wrong', 'shuffled'):
-                        ablations[mode] = evaluate(model, val_loader, satellite_encoder, device, current, criterion,
-                            max_steps=1 if smoke_steps is not None else int(config.get('ablation_steps', 4)), dop_mode=mode)
+                ablations, long_results = {}, {}
+                if ablate:
+                    subset = [ids[i] for i in validation_indices(len(ids), int(config.get('ablation_steps', 4)))]
+                    selected = [i for i in subset if i in rows]
+                    if selected:
+                        ablations['correct'] = summarize([rows[i] for i in selected])
+                        for mode in ('wrong', 'shuffled'):
+                            ablations[mode] = evaluate(model, val_loader, satellite_encoder, device, config,
+                                                       criterion, dop_mode=mode, indices=selected)
+                if long_eval:
+                    for frames in config['long_val_frames']:
+                        long_cfg = dict(config, sequence_length=frames, min_sequence_length=frames,
+                                        source_sequence_length=frames)
+                        long_ds, long_loader, _ = make_loader(split['val'], long_cfg)
+                        try:
+                            long_results[frames] = evaluate(model, long_loader, satellite_encoder, device,
+                                                            long_cfg, criterion, max_steps=1)
+                        finally:
+                            long_ds.close()
+                    if device.type == 'cuda':
+                        torch.cuda.empty_cache()
             barrier()
             states = [None] * world
-            if world > 1: dist.all_gather_object(states, rng_state())
-            else: states[0] = rng_state()
+            if full:
+                if world > 1: dist.all_gather_object(states, rng_state())
+                else: states[0] = rng_state()
             if rank == 0:
-                improved = not val['skipped_sequences'] and val['final_camera_xy_rmse_m'] < best
+                improved = full and not val['skipped_sequences'] and val['final_camera_xy_rmse_m'] < best
                 if improved:
                     best = val['final_camera_xy_rmse_m']
                 record = dict(step=step, skipped_sequences=val['skipped_sequences'], total=val['total'], geometry=val['geometry_total'],
@@ -384,32 +457,37 @@ def train(config, resume=None, smoke_steps=None):
                               point_3d_rmse_m=val['final_point_3d_rmse_m'],
                               prefix_camera_xy_rmse_m=val['prefix_camera_xy_rmse_m'],
                               prefix_point_xy_rmse_m=val['prefix_point_xy_rmse_m'],
-                              wrong_camera_xy_rmse_m=ablations.get('wrong', val)['final_camera_xy_rmse_m'],
-                              shuffled_camera_xy_rmse_m=ablations.get('shuffled', val)['final_camera_xy_rmse_m'],
-                              chunk_size=current['window_size'], overlap_size=current['overlap_size'])
+                              validation='full' if full else 'quick', sequences=len(rows),
+                              chunk_size=config['window_size'], overlap_size=config['overlap_size'])
                 record.update(scale_metrics(val))
-                if ablations:
-                    record['correct_camera_xy_rmse_m'] = ablations['correct']['final_camera_xy_rmse_m']
+                for mode, metrics in ablations.items():
+                    record[f'{mode}_camera_xy_rmse_m'] = metrics['final_camera_xy_rmse_m']
                 write_log(output, 'val', record)
                 (output / 'val').mkdir(exist_ok=True)
                 (output / 'val' / f'step_{step:06d}.json').write_text(json.dumps(
-                    {'metrics': val, 'satellite_ablation': ablations}, indent=2))
+                    {'metrics': val, 'satellite_ablation': ablations, 'long': long_results}, indent=2))
                 (output / 'val' / f'rollout_{step:06d}.json').write_text(json.dumps(
                     {'step': step, 'protocol': config.get('validation_satellite_mode', 'full'),
                      'convergence': convergence, 'satellite_ablation': ablations}, indent=2))
-                checkpoint = dict(joint=joint_state(model), optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), step=step,
-                                  epoch=epoch, offset=offset, best=best, rank_rng=states, config=config, split=split,
-                                  base_commit='e8dd1ef9d9')
-                torch.save(checkpoint, output / 'latest.pt.tmp')
-                os.replace(output / 'latest.pt.tmp', output / 'latest.pt')
-                if improved: shutil.copy2(output / 'latest.pt', output / 'best.pt')
+                if full:
+                    checkpoint = dict(joint=joint_state(model), optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), step=step,
+                                      epoch=epoch, offset=offset, best=best, rank_rng=states, config=config, split=split,
+                                      base_commit='b9874eb')
+                    save_checkpoint(output, checkpoint, improved)
+                    del checkpoint
                 print(format_record('val', record), flush=True)
             barrier()
             last_time, last_step = time.monotonic(), step
-        del prediction, losses, batch
     train_ds.close()
-    if rank == 0: val_ds.close()
-    if world > 1: dist.destroy_process_group()
+    if rank == 0:
+        val_ds.close()
+        run_lock.close()
+    if world > 1:
+        # Release the DDP buckets and allocator cache before NCCL teardown.
+        del train_model
+        if device.type == 'cuda':
+            torch.cuda.empty_cache()
+        dist.destroy_process_group()
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

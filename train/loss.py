@@ -7,13 +7,15 @@ from loger.datasets.georeferencing import transform_xy
 from loger.models.layers.sah import DOP_PIXEL_UNIT, canonicalize_geometry, project_to_dop, project_to_dop_3d
 
 
-def depth_to_pointmap(depth, intrinsics):
+def depth_to_pointmap(depth, intrinsics, grid=(slice(None), slice(None))):
     batch, frames, height, width = depth.shape
     y, x = torch.meshgrid(
-        torch.arange(height, device=depth.device, dtype=depth.dtype),
-        torch.arange(width, device=depth.device, dtype=depth.dtype),
+        torch.arange(height, device=depth.device, dtype=depth.dtype)[grid[0]],
+        torch.arange(width, device=depth.device, dtype=depth.dtype)[grid[1]],
         indexing="ij",
     )
+    depth = depth[:, :, grid[0], grid[1]]
+    height, width = depth.shape[-2:]
     pixels = torch.stack((x, y, torch.ones_like(x)), dim=-1)
     rays = torch.linalg.solve(intrinsics, pixels.reshape(-1, 3).T.expand(batch, frames, 3, -1))
     points = rays.transpose(-1, -2).reshape(batch, frames, height, width, 3) * depth[..., None]
@@ -103,8 +105,9 @@ def global_pointmap_loss(predicted, predicted_poses, target, target_poses, valid
 
 
 class LoGeRLoss(torch.nn.Module):
-    def __init__(self, lambda_global=1.0, lambda_rotation=0.1, lambda_translation=10.0):
+    def __init__(self, lambda_global=1.0, lambda_rotation=0.1, lambda_translation=10.0, scale_stride=1):
         super().__init__()
+        self.scale_stride = scale_stride
         self.lambda_global = lambda_global
         self.lambda_rotation = lambda_rotation
         self.lambda_translation = lambda_translation
@@ -133,7 +136,12 @@ class LoGeRLoss(torch.nn.Module):
         gt_poses = torch.where(valid_frames[..., None, None], gt_poses, identity)
         target = torch.where(valid[..., None], target, 0)
         predicted = torch.where(valid[..., None], predicted, 0)
-        scale = estimate_scale(predicted, target, valid)
+        stride = self.scale_stride if self.training else 1
+        sampled = valid[:, :, ::stride, ::stride]
+        if stride > 1 and sampled.flatten(1).any(1).all():
+            scale = estimate_scale(predicted[:, :, ::stride, ::stride], target[:, :, ::stride, ::stride], sampled)
+        else:
+            scale = estimate_scale(predicted, target, valid)
         local = local_pointmap_loss(predicted, target, valid, scale)
         pose, rotation, translation = relative_pose_loss(
             poses, gt_poses, scale, valid_frames, self.lambda_rotation, self.lambda_translation)
@@ -157,25 +165,39 @@ class LoGeRLoss(torch.nn.Module):
 
 
 class SatelliteGeographicLoss(torch.nn.Module):
-    def __init__(self, lambda_camera=1., lambda_point=1., lambda_point_3d=1., refine_decay=.6):
+    def __init__(self, lambda_camera=1., lambda_point=1., lambda_point_3d=1., refine_decay=.6, point_stride=1):
         super().__init__()
         self.lambda_camera = lambda_camera
         self.lambda_point = lambda_point
         self.lambda_point_3d = lambda_point_3d
         self.refine_decay = float(refine_decay)
+        self.point_stride = point_stride
 
     def forward(self, prediction, target, *, prefix_metrics=None):
         """Each refinement of chunk t aligns all unique frames observed through t."""
         windows = prediction['satellite_windows']
         device = windows[0]['phi'].device
         with torch.autocast(device_type=device.type, enabled=False):
-            cache = self._targets(target, device)
-            prefixes = []
+            stride = self.point_stride if self.training else 1
+            h, w = target['depth'].shape[-2:]
+            grid = tuple(slice(torch.randint(min(stride, size), ()).item() if stride > 1 else 0,
+                               None, stride) for size in (h, w))
+            cache = self._targets(target, device, grid)
+            prefixes, past_cameras, past_points = [], [], []
             for index, window in enumerate(windows):
-                history = windows[:index + 1]
-                steps = window['phi_steps']
+                # Keep the entire newest window. Older windows give overlap to their successor.
+                cameras = window['canonical_cameras'].detach()
+                points = window['canonical_points'].detach()[:, :, grid[0], grid[1]]
+                history_c = torch.cat([*past_cameras, cameras], dim=1)
+                history_p = torch.cat([*past_points, points], dim=1)
+                end = windows[index + 1]['start'] if index + 1 < len(windows) else window['end']
+                count = end - window['start']
+                past_cameras.append(cameras[:, :count])
+                past_points.append(points[:, :count])
+                steps = window['phi_steps'] if self.training else [window['phi']]
                 weights = [self.refine_decay ** r for r in reversed(range(len(steps)))]
-                results = [self._project(history, phi, cache) for phi in steps]
+                results = [self._project(history_c, history_p, phi, cache, metrics=i == len(steps)-1)
+                           for i, phi in enumerate(steps)]
                 # Only loss terms are refinement-weighted. Metrics use the last refinement.
                 prefix = results[-1].copy()
                 for key in ('total', 'camera_xy', 'point_xy', 'point_3d'):
@@ -183,9 +205,9 @@ class SatelliteGeographicLoss(torch.nn.Module):
                 prefixes.append(prefix)
                 if prefix_metrics is not None:
                     # Validation only. Online metrics use the de-duplicated current segment.
-                    end = windows[index + 1]['start'] if index + 1 < len(windows) else window['end']
                     with torch.no_grad():
-                        online = self._project([dict(window, end=end)], steps[-1], cache)
+                        online = self._project(cameras[:, :count], points[:, :count], steps[-1], cache,
+                                               start=window['start'], metrics=True)
                     metrics = {k: v.detach() for k, v in prefix.items() if k.endswith('_rmse_m')}
                     metrics.update({'online_' + k: online[k] for k in list(metrics)})
                     prefix_metrics.append(metrics)
@@ -197,7 +219,7 @@ class SatelliteGeographicLoss(torch.nn.Module):
         return result
 
     @staticmethod
-    def _targets(target, device):
+    def _targets(target, device, grid):
         required = ('absolute_poses', 'depth', 'K', 'world_to_dop')
         t = {key: target[key].to(device).float() for key in required}
         matrix = t['world_to_dop']
@@ -206,9 +228,9 @@ class SatelliteGeographicLoss(torch.nn.Module):
         height_gsd = torch.linalg.det(inverse[:, :2, :2]).abs().sqrt()
         valid_mask = target['valid_mask'].to(device) if 'valid_mask' in target else None
         crop_mask = target.get('mask_outside_dop')
-        local_all, valid_all = depth_to_pointmap(t['depth'], t['K'])
+        local_all, valid_all = depth_to_pointmap(t['depth'], t['K'], grid)
         if valid_mask is not None:
-            valid_all = valid_all & valid_mask
+            valid_all = valid_all & valid_mask[:, :, grid[0], grid[1]]
         poses_all = t['absolute_poses']
         world_all = torch.einsum('bnij,bnhwj->bnhwi', poses_all[..., :3, :3], local_all) + poses_all[:, :, None, None, :3, 3]
         point_gt_all = transform_xy(world_all[..., :2], matrix)
@@ -228,58 +250,36 @@ class SatelliteGeographicLoss(torch.nn.Module):
                     height=height_all, camera_gt=camera_gt, camera_valid=camera_valid,
                     poses=poses_all, inverse=inverse, height_gsd=height_gsd)
 
-    def _project(self, windows, phi, cache):
-        losses, camera_errors, point_errors, point_3d_errors = [], [], [], []
-        inverse, height_gsd = cache['inverse'], cache['height_gsd']
+    def _project(self, cameras, points, phi, cache, *, start=0, metrics=False):
+        span = slice(start, start + cameras.shape[1])
+        camera = project_to_dop(cameras, phi)
+        xyz = project_to_dop_3d(points, phi)
+        camera_valid = cache['camera_valid'][:, span]
+        valid = cache['valid'][:, span] & torch.isfinite(xyz).all(-1)
+        nc, np = camera_valid.sum(), valid.sum()
         norm = DOP_PIXEL_UNIT
-        # Overlap frames belong to the later window within this prefix.
-        for index, window in enumerate(windows):
-            start = window['start']
-            end = windows[index + 1]['start'] if index + 1 < len(windows) else window['end']
-            count = end - start
-            poses = cache['poses'][:, start:end]
-            camera_gt = cache['camera_gt'][:, start:end]
-            # Alignment trains phi through shared features, never through geometry outputs.
-            camera = project_to_dop(window['canonical_cameras'][:, :count].detach(), phi).float()
-            camera_valid = cache['camera_valid'][:, start:end]
-            camera_loss = F.smooth_l1_loss(camera[camera_valid] / norm, camera_gt[camera_valid] / norm, beta=.01, reduction='sum')
-            valid = cache['valid'][:, start:end]
-            world = cache['world'][:, start:end]
-            point_gt_xyz = cache['point_xyz'][:, start:end]
-            height_gt_m = cache['height'][:, start:end]
-            point_xyz = project_to_dop_3d(window['canonical_points'][:, :count].detach(), phi).float()
-            point = point_xyz[..., :2]
-            valid = valid & torch.isfinite(point_xyz).all(-1)
-            # The XY loss uses the same two coordinates as the XYZ loss.
-            errors = F.smooth_l1_loss(point_xyz[valid] / norm, point_gt_xyz[valid] / norm,
-                                      beta=.01, reduction='none')
-            losses.append(torch.stack((camera_loss, errors[:, :2].contiguous().sum(), errors.sum())))
-            # Metric errors use georeferencing directly; there is no fitted SE3/Sim3.
-            camera_errors.append((transform_xy(camera, inverse) - poses[..., :2, 3]).norm(dim=-1)[camera_valid])
-            point_delta = transform_xy(point, inverse) - world[..., :2]
-            height_delta = point_xyz[..., 2] * height_gsd[:, None, None, None] - height_gt_m
-            point_errors.append(point_delta.norm(dim=-1)[valid])
-            xyz_delta = torch.cat((point_delta, height_delta[..., None]), -1)
-            point_3d_errors.append(xyz_delta.norm(dim=-1)[valid])
-        camera_errors = torch.cat(camera_errors)
-        point_errors = torch.cat(point_errors)
-        point_3d_errors = torch.cat(point_3d_errors)
-        n_camera, n_point = camera_errors.numel(), point_errors.numel()
-        camera_sum, point_sum, xyz_sum = torch.stack(losses).sum(0)
-        camera_loss = camera_sum / (max(n_camera, 1) * 2)
-        point_loss = point_sum / (max(n_point, 1) * 2)
-        point_3d_loss = xyz_sum / (max(n_point, 1) * 3)
-        total = (self.lambda_camera * camera_loss + self.lambda_point * point_loss
-                 + self.lambda_point_3d * point_3d_loss)
-        def rmse(errors):
-            return (errors.detach().square().sum() / max(errors.numel(), 1)).sqrt()
-
-        return dict(total=total, camera_xy=camera_loss, point_xy=point_loss, point_3d=point_3d_loss,
-                    camera_xy_rmse_m=rmse(camera_errors),
-                    point_xy_rmse_m=rmse(point_errors),
-                    point_3d_rmse_m=rmse(point_3d_errors),
-                    camera_count=camera_errors.new_tensor(n_camera),
-                    point_count=point_errors.new_tensor(n_point))
+        cam_error = F.smooth_l1_loss(camera / norm, cache['camera_gt'][:, span] / norm,
+                                     beta=.01, reduction='none')
+        error = F.smooth_l1_loss(xyz / norm, cache['point_xyz'][:, span] / norm,
+                                 beta=.01, reduction='none')
+        camera_loss = cam_error.masked_fill(~camera_valid[..., None], 0).sum() / (nc.clamp_min(1) * 2)
+        per_axis = error.masked_fill(~valid[..., None], 0).flatten(0, -2).sum(0) / np.clamp_min(1)
+        point_loss, xyz_loss = per_axis[:2].mean(), per_axis.mean()
+        total = self.lambda_camera * camera_loss + self.lambda_point * point_loss + self.lambda_point_3d * xyz_loss
+        result = dict(total=total, camera_xy=camera_loss, point_xy=point_loss, point_3d=xyz_loss)
+        if metrics:
+            with torch.no_grad():
+                camera_delta = transform_xy(camera, cache['inverse']) - cache['poses'][:, span, :2, 3]
+                point_delta = transform_xy(xyz[..., :2], cache['inverse']) - cache['world'][:, span, ..., :2]
+                height_delta = xyz[..., 2] * cache['height_gsd'][:, None, None, None] - cache['height'][:, span]
+                cam_sq = camera_delta.square().sum(-1).masked_fill(~camera_valid, 0).sum()
+                xy_sq = point_delta.square().sum(-1).masked_fill(~valid, 0).sum()
+                z_sq = height_delta.square().masked_fill(~valid, 0).sum()
+                result.update(camera_count=nc.float(), point_count=np.float(),
+                              camera_xy_rmse_m=(cam_sq / nc.clamp_min(1)).sqrt(),
+                              point_xy_rmse_m=(xy_sq / np.clamp_min(1)).sqrt(),
+                              point_3d_rmse_m=((xy_sq + z_sq) / np.clamp_min(1)).sqrt())
+        return result
 
 
 def log_norm(points):
@@ -341,12 +341,13 @@ class JointLoss(torch.nn.Module):
     def __init__(self, lambda_camera=1., lambda_point=1., lambda_point_3d=1., lambda_geometry=1., lambda_alignment=.5,
                  sah_refine_decay=.6, monitor_geometry=True,
                  geometry_loss_mode='native_loger',
-                 lambda_global=.5, lambda_rotation=.1, lambda_translation=10.):
+                 lambda_global=.5, lambda_rotation=.1, lambda_translation=10.,
+                 alignment_point_stride=1, scale_estimation_stride=1):
         super().__init__()
         self.alignment = SatelliteGeographicLoss(lambda_camera, lambda_point, lambda_point_3d,
-                                                 sah_refine_decay)
+                                                 sah_refine_decay, alignment_point_stride)
         if geometry_loss_mode == 'native_loger':
-            self.geometry = LoGeRLoss(lambda_global, lambda_rotation, lambda_translation)
+            self.geometry = LoGeRLoss(lambda_global, lambda_rotation, lambda_translation, scale_estimation_stride)
         elif geometry_loss_mode == 'canonical':
             self.geometry = CanonicalGeometryLoss()
         else:

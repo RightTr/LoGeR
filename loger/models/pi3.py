@@ -1,5 +1,7 @@
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
+from torch.utils._pytree import tree_flatten, tree_unflatten
 from functools import partial
 from copy import deepcopy
 from typing import Optional, Union, List
@@ -41,7 +43,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             ttt_gradient_checkpointing: Optional[bool] = None,
             satellite_enabled: bool = False,
             cross_indices=(3, 7, 11, 15, 19, 23, 27, 31, 35),
-            satellite_grid: int = 16,
+            uav_encoder_batch_size: int = 8,
+            offload_chunk_state: bool = False,
             satellite_dim: int = 512,
             satellite_heads: int = 8,
             sah_refine_steps: int = 4,
@@ -140,12 +143,14 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         self.dec_embed_dim = dec_embed_dim
         self.detach_cross_uav_features = detach_cross_uav_features
         self.detach_sah_camera_tokens = detach_sah_camera_tokens
+        self.offload_chunk_state = offload_chunk_state
+        self.uav_encoder_batch_size = uav_encoder_batch_size
         self.satellite_enabled = bool(satellite_enabled)
         self.cross_indices = tuple(cross_indices)
         if self.satellite_enabled:
             if any(i < 0 or i >= dec_depth for i in self.cross_indices):
                 raise ValueError(f"cross_indices must be decoder block indices in [0, {dec_depth - 1}]")
-            self.satellite_embedding = SatelliteTokenEmbedding(dim=satellite_dim, grid=satellite_grid)
+            self.satellite_embedding = SatelliteTokenEmbedding(dim=satellite_dim)
             self.satellite_cross = nn.ModuleList([
                 SatelliteCrossBlock(satellite_dim, dec_embed_dim, satellite_heads) for _ in self.cross_indices])
             self.satellite_fusion = SatelliteStateFusion(satellite_dim)
@@ -370,7 +375,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
 
     def decode(self, hidden, N, H, W, ttt_dict: Optional[dict] = None, window_size: Optional[int] = None, overlap_size: Optional[int] = None,
                turn_off_ttt=False, turn_off_swa=False,
-               satellite_state=None):
+               satellite_state=None, cross_ratios=None):
         BN, hw, _ = hidden.shape
         B = BN // N
 
@@ -524,7 +529,8 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                     satellite_state, cross_ratio = torch.utils.checkpoint.checkpoint(cross, satellite_state, uav_readout, use_reentrant=False)
                 else:
                     satellite_state, cross_ratio = cross(satellite_state, uav_readout)
-                self._satellite_cross_ratios.append(cross_ratio)
+                if cross_ratios is not None:
+                    cross_ratios.append(cross_ratio)
                 if stage >= len(self.satellite_cross) - 2:
                     satellite_view_outputs.append(satellite_state[:, 0])
 
@@ -555,6 +561,26 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             satellite_state,
         )
     
+    def _checkpoint_chunk(self, hidden, n, h, w, **kwargs):
+        # Expose nested TTT/SWA tensors to save_on_cpu instead of retaining
+        # progressively more fast weights on GPU in checkpoint closures.
+        args, spec = tree_flatten(kwargs)
+        ratios = []
+
+        def run(features, *state):
+            ratios.clear()
+            return self.decode(features, n, h, w, **tree_unflatten(state, spec), cross_ratios=ratios)
+
+        with torch.autograd.graph.save_on_cpu(pin_memory=True):
+            result = checkpoint(run, hidden, *args, use_reentrant=False)
+        self._satellite_cross_ratios.extend(ratios)
+        return result
+
+    def _encode_uav(self, frames):
+        frames = (frames.to(self.image_mean.device) - self.image_mean) / self.image_std
+        features = self.uav_encoder(frames, is_training=True)
+        return features["x_norm_patchtokens"] if isinstance(features, dict) else features
+
     def forward(self, imgs, *args, **kwargs):
         # Windowing controls (optional)
         window_size = kwargs.pop('window_size', -1)
@@ -577,8 +603,6 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         if imgs.dim() == 4:
             imgs = imgs.unsqueeze(0)
 
-        # Normalize
-        # imgs = (imgs - self.image_mean) / self.image_std
 
         B, N, C, H, W = imgs.shape
         patch_h, patch_w = H // 14, W // 14
@@ -636,18 +660,22 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         all_gate_scales: List[torch.Tensor] = []
         all_attn_gate_scales: List[torch.Tensor] = []
         
-        windows_iter = windows
-        for window_idx, (start_idx, end_idx) in enumerate(windows_iter):
+        offload = localize and self.training and self.offload_chunk_state and torch.is_grad_enabled()
+        decode = self._checkpoint_chunk if offload else partial(self.decode, cross_ratios=self._satellite_cross_ratios)
+        cached_uav = None
+        if localize and not self.uav_encoder.training:
+            # The frozen encoder is frame-independent. Cache only for this rollout.
+            with torch.no_grad():
+                chunks = imgs.flatten(0, 1).split(self.uav_encoder_batch_size)
+                cached_uav = torch.cat([self._encode_uav(chunk) for chunk in chunks]).unflatten(0, (B, N))
+        for window_idx, (start_idx, end_idx) in enumerate(windows):
             # LoopMap recurrence: original satellite tokens are reinjected by
             # W_X while W_Z learns how much of the full prior state to retain.
             previous_satellite = satellite_state.detach() if detach_satellite_state and satellite_state is not None else satellite_state
             satellite_state = self.satellite_fusion(satellite_base, previous_satellite if window_idx else None) if localize else None
             if reset_every > 0 and window_idx > 0 and window_idx % reset_every == 0:
                 reset_adaptive_states()
-            imgs_w = imgs[:, start_idx:end_idx]  # (B, Nw, C, H, W)
-            imgs_w = imgs_w.to(self.image_mean.device)
-            imgs_w = (imgs_w - self.image_mean) / self.image_std
-            Nw = imgs_w.shape[1]
+            Nw = end_idx - start_idx
             # Initialize to satisfy static analyzers; will be set inside decode loop
             hidden = None  # type: ignore[assignment]
             pos = None     # type: ignore[assignment]
@@ -661,10 +689,10 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 if self.swa.layers and swa_history is None:
                     swa_history = [None] * len(self.attn_insert_after)
 
-                imgs_flat = imgs_w.reshape(B * Nw, C, H, W)
-                hidden_input = self.uav_encoder(imgs_flat, is_training=True)
-                if isinstance(hidden_input, dict):
-                    hidden_input = hidden_input["x_norm_patchtokens"]
+                if cached_uav is None:
+                    hidden_input = self._encode_uav(imgs[:, start_idx:end_idx].flatten(0, 1))
+                else:
+                    hidden_input = cached_uav[:, start_idx:end_idx].flatten(0, 1)
 
                 # Prepare adapter control dictionaries for decode
                 ttt_state = None
@@ -692,7 +720,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                         "ttt": ttt_state,
                         "attn": attn_state,
                     }
-                hidden, pos, ttt_output_info, decode_avg_gate_scale, decode_avg_attn_gate_scale, _decode_gate_scales, decoder_last_two, satellite_last_two, satellite_state = self.decode(
+                hidden, pos, ttt_output_info, decode_avg_gate_scale, decode_avg_attn_gate_scale, _decode_gate_scales, decoder_last_two, satellite_last_two, satellite_state = decode(
                     hidden_input, Nw, H, W,
                     ttt_dict=ttt_dict,
                     window_size=window_size,
@@ -712,9 +740,14 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
                 if ttt_output_info is not None:
                     swa_history = ttt_output_info.get("history", swa_history)
 
-            point_hidden = self.point_decoder(hidden, xpos=pos)
+            def geometry_decode(module):
+                if offload:
+                    return checkpoint(module, hidden, xpos=pos, use_reentrant=False)
+                return module(hidden, xpos=pos)
+
+            point_hidden = geometry_decode(self.point_decoder)
             if self.use_conf and self.conf_decoder is not None:
-                conf_hidden = self.conf_decoder(hidden, xpos=pos)
+                conf_hidden = geometry_decode(self.conf_decoder)
             else:
                 conf_hidden = None
             
@@ -725,7 +758,7 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             else:
                 metric_hidden = None
 
-            camera_hidden = self.camera_decoder(hidden, xpos=pos)
+            camera_hidden = geometry_decode(self.camera_decoder)
 
             global_camera_hidden = camera_hidden
 

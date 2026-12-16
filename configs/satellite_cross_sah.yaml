@@ -7,8 +7,11 @@ data_root: null
 device: cuda:0
 seed: 42
 cross_indices: [3, 7, 11, 15, 19, 23, 27, 31, 35]
-satellite_grid: 16
+# Dynamic satellite tokens, 28 px stride over frozen DINO /14 features.
 satellite_dim: 512
+uav_encoder_batch_size: 8
+alignment_point_stride: 4
+scale_estimation_stride: 4
 satellite_heads: 8
 image_size: [252, 448]
 # Joint recurrent LoGeR + satellite alignment. DINO and geometry decoder/head stay frozen.
@@ -72,11 +75,17 @@ freeze_loger: false
 detach_satellite_state: false
 weight_decay: 0.05
 grad_clip: 1.0
+offload_chunk_state: true
 decoder_gradient_checkpointing: true
 ttt_gradient_checkpointing: true
 satellite_gradient_checkpointing: true
-steps: 15000
+steps: 80000
 log_every: 10
 validate_every: 100
+quick_val_steps: 4
+full_validate_every: 500
+ablation_every: 500
+long_validate_every: 2000
+long_val_frames: [128, 256]
 val_steps: 24
-output: runs/satellite_cross_sah_native_b
+output: runs/satellite_cross_sah_native_b_80k

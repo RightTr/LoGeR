@@ -15,22 +15,26 @@ def autocast(device):
 
 
 @torch.no_grad()
-def evaluate(model, loader, satellite_encoder, device, config, criterion, max_steps=None, dop_mode='correct'):
+def evaluate(model, loader, satellite_encoder, device, config, criterion, max_steps=None, dop_mode='correct', *, indices=None, rows=None):
     from train.train import forward
     was_training = model.training
     model.eval()
+    previous_mode = criterion.training
+    criterion.eval()
     records = []
     skipped = 0
     limit = int(config['val_steps'] if max_steps is None else max_steps)
     count = min(len(loader.dataset), limit) if limit > 0 else len(loader.dataset)
-    selected = torch.linspace(0, len(loader.dataset) - 1, count).round().long().tolist()
+    selected = indices if indices is not None else validation_indices(len(loader.dataset), count)
     batches = (torch.utils.data.default_collate([loader.dataset[i]]) for i in selected)
     traces = []
-    for batch in batches:
+    for sample_id, batch in zip(selected, batches):
         with autocast(device):
             prediction = forward(model, batch, satellite_encoder, loader.dataset, device, config, dop_mode)
         prefixes = []
         losses = criterion(prediction, batch, prefix_metrics=prefixes)
+        windows = prediction['satellite_windows']
+        del prediction
         if not losses['batch_valid']:
             skipped += 1
             print('Invalid validation sequence', batch['sequence'], dop_mode, flush=True)
@@ -43,8 +47,9 @@ def evaluate(model, loader, satellite_encoder, device, config, criterion, max_st
             values[f'prefix_{key}'] = values[key]
             values[f'final_{key}'] = float(final_metrics[key])
         records.append(values)
+        if rows is not None:
+            rows[sample_id] = values
         trace = []
-        windows = prediction['satellite_windows']
         for index, (window, metrics) in enumerate(zip(windows, prefixes)):
             end = windows[index + 1]['start'] if index + 1 < len(windows) else window['end']
             row = dict(start=window['start'], end=end, prefix_end=window['end'])
@@ -52,10 +57,20 @@ def evaluate(model, loader, satellite_encoder, device, config, criterion, max_st
                 row[key] = row['prefix_' + key] = float(metrics[key])
                 row['online_' + key] = float(metrics['online_' + key])
             trace.append(row)
+        del windows
         traces.append(dict(sequence=batch['sequence'][0], frame_ids=batch['frame_ids'].tolist(),
                            protocol=batch['satellite_protocol'][0], windows=trace))
     model.train(was_training)
+    criterion.train(previous_mode)
     model._satellite_validation_traces = traces
+    return summarize(records, skipped)
+
+
+def validation_indices(size, count):
+    return torch.linspace(0, size - 1, min(size, count)).round().long().tolist()
+
+
+def summarize(records, skipped=0):
     if not records:
         raise RuntimeError(f'No valid validation sequences for {dop_mode}')
     result = {k: sum(row[k] for row in records) / len(records) for k in records[0]}
@@ -85,7 +100,7 @@ def main():
     args = parser.parse_args()
     config = yaml.safe_load(Path(args.config).read_text())
     if args.satellite_mode: config['validation_satellite_mode'] = args.satellite_mode
-    if args.frames: config['sequence_length'] = args.frames
+    if args.frames: config.update(sequence_length=args.frames, min_sequence_length=args.frames, source_sequence_length=args.frames)
     if args.window_size: config['window_size'] = args.window_size
     if args.overlap_size is not None: config['overlap_size'] = args.overlap_size
     device = torch.device(config['device'])

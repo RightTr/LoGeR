@@ -56,9 +56,11 @@ projection/PE, nine satellite update blocks, LoopMap-style chunk fusion and
 SAH from the first step. Both DINO encoders and all geometry decoders/heads
 remain frozen. Cross reads UAV features without writing UAV states.
 
-Satellite features are computed on demand by a frozen DINOv2-L/14-Reg encoder,
-pooled to 16×16 tokens, receive
-Terra3R-style Fourier position embeddings, and read UAV features after decoder
+The frozen satellite DINOv2-L/14-Reg encoder samples its tile features directly
+at 28 px intervals. A prepared H×W crop produces `ceil(H/28) × ceil(W/28)`
+spatial tokens plus one view token. Overlapping tiles blend at common sample
+locations. Fourier positions use the visible center of each cell, including
+partial cells along the edges. Satellite tokens read UAV features after decoder
 indices 3, 7, ..., 35. Each 512D update includes satellite self-attention,
 cross attention and MLP. Across chunks, LoopMap fusion initializes the state as
 `W_X S0 + W_Z S_previous + b`, initialized as `S0`. The X-VGGT-style SAH
@@ -66,48 +68,33 @@ projects all per-frame Camera tokens from the final two decoder layers and the
 last two Satellite View Tokens to 512D, then uses a shared Transformer Refine4
 readout to predict gravity, yaw, scale and XY translation.
 
-Following local Terra3R, prediction and GT use their first camera origin and
-median first-view point distance as a differentiable canonical gauge, shared
-across all recurrent windows of a sequence. Geometry
-metrics compare canonical 3D points/cameras in their first-camera orientation,
-canonical log-depth, and relative rotations. Point distance uses Terra3R's log-norm
-and per-view 95% trimming. Absolute GT stays outside network inputs. Geographic
-camera XY, dense point XY and point 3D supervision retain fixed 512-pixel units;
-3D height is relative to the first camera and converted with DOP GSD.
+Training uses 48-frame rollouts with a window/overlap curriculum from 12/3
+to 4/1. Frozen UAV DINO processes each unique frame once in batches of eight.
+The satellite state and native TTT/SWA history persist within a rollout.
 
-The final recurrent satellite state produces one alignment for the entire trajectory.
-All chunks are projected with that final alignment; overlap frames are assigned to
-the later chunk and geographic losses are weighted by valid frame/pixel counts.
-Validation traces report both each chunk’s online alignment and final alignment.
+The default objective is `L_native + 0.5 * L_geographic`. Native geometry uses
+full-resolution local and global pointmaps and relative poses. Only its shared
+weighted median scale fit uses a stride-4 grid during training. Geographic
+alignment uses the first predicted camera and first-view median distance as a
+fixed reference. Projection inputs are detached. Each of four refinements
+aligns the full observed prefix, assigning overlaps to the later window.
+Training uses one random stride-4 grid per sequence for geographic points
+and retains every camera. XY camera, XY point and XYZ point weights are
+1, 1 and 0.2. SAH updates center-relative XY in units of 512 pixels.
 
-The objective is `L = L_canonical_geometry + 0.2 * L_geographic`; geographic
-camera/point-XY/point-3D weights are all 1. With LoGeR frozen and Cross read-only,
-canonical geometry losses do not reach trainable parameters. SAH uses learning
-rate `1e-4`, with warmup/cosine
-decay; satellite projection/PE and Cross use the same learning rate.
+On 24 GB GPUs, `offload_chunk_state` checkpoints window decoding and stages
+recurrent tensors and AdamW moments in host memory. This preserves gradients
+through all windows at the cost of recomputation and CPU/GPU transfers.
 
-Satellite tokens are initialized once per sequence and carried through every window.
-A fresh sequence resets satellite state; native geometry merging and TTT/SWA
-history keep their original behavior.
-
-Training uses 48-frame samples (minimum 24), split into 6-frame chunks with
-2-frame overlap. Satellite crops
-follow local Terra3R's 2–98% depth footprint, 8-patch crop jitter and 0.5–1.0 resize;
-the pixel-center affine and GSD are updated together. RGB, depth and pose pairing,
-map loading and augmentations run inside the dataset loader; no
-preparation script or feature cache is required. Optional `data_root` remaps split
-paths to `<data_root>/<scene>/<tile>`. Inputs use the configured format directly,
-without extra shape/path checks, resume compatibility checks or silent error recovery.
-
-Validation uses fixed chronological sequences, deterministic crops, and samples
-across the complete split. It records geographic/geometry metrics, per-window
-alignment/state traces and correct/wrong/shuffled-map comparisons. `footprint`
-validation uses a **GT-guided map ROI**, as in Terra3R; use `--satellite-mode full`
-for full-tile localization. Training writes `train.log`, atomic `status.json`,
-`val/rollout_*.json`, and resumable `latest.pt`/`best.pt` (all jointly trainable LoGeR and
-satellite parameters, optimizer, scheduler, per-rank RNG, epoch and sampler offset). Frozen
-DINO and geometry weights are restored from the base LoGeR checkpoint. Logs include throughput, timings, learning
-rate, gradient norm, Cross gates, per-update ratios, state RMS, process RAM/swap and GPU memory.
+Validation uses the fixed configured window and overlap, all points, a dense
+scale fit and the last refinement of each prefix. Its loss differs from the
+training objective. Every 100 steps a quick pass evaluates four sequences.
+Every 500 steps the full 24-sequence pass replaces the quick pass, reuses
+correct-map results for the four paired map ablations and saves a checkpoint.
+Only full validation selects the best checkpoint. Every 2,000 steps an
+additional sequence is evaluated at 128 and 256 frames. The default
+`footprint` protocol uses a GT-guided crop. Use `--satellite-mode full`
+for full-tile localization. Logs and rollout JSON are under the output directory.
 
 Configure checkpoint and data paths in
 [configs/satellite_cross_sah.yaml](/home/right/LoGeR/configs/satellite_cross_sah.yaml).
@@ -119,7 +106,7 @@ synchronized; rank 0 validates and saves checkpoints. The entry points are:
 ```bash
 bash train/run.sh --smoke-steps 3
 bash train/run.sh
-python -m train.validation --config configs/satellite_cross_sah.yaml --checkpoint runs/satellite_cross_sah_joint/best.pt --max-windows 24
+python -m train.validation --config configs/satellite_cross_sah.yaml --checkpoint runs/satellite_cross_sah_native_b/best.pt --max-windows 24
 ```
 
 ## Citation
