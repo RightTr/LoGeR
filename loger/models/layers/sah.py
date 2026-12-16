@@ -15,17 +15,22 @@ def activate_phi(raw):
 
 class SatelliteSAH(nn.Module):
     """Shared Transformer refinement over all camera tokens and one satellite token."""
-    def __init__(self, camera_dim=2048, satellite_dim=1024, dim=512, heads=8, depth=2, mlp_ratio=4., refinements=4):
+    dim = 1024
+    heads = 16
+
+    def __init__(self, depth=2, mlp_ratio=4., refinements=4):
         super().__init__()
         self.refinements = refinements
-        self.camera_projection = nn.Sequential(nn.LayerNorm(camera_dim), nn.Linear(camera_dim, dim))
-        self.satellite_projection = nn.Sequential(nn.LayerNorm(satellite_dim), nn.Linear(satellite_dim, dim))
-        layer = nn.TransformerEncoderLayer(dim, heads, int(dim * mlp_ratio), batch_first=True,
+        self.camera_projection = nn.Sequential(nn.LayerNorm(2048), nn.Linear(2048, self.dim))
+        # Satellite state is already native DINOv2-L width; normalisation is
+        # sufficient and deliberately does not introduce a channel projection.
+        self.satellite_projection = nn.LayerNorm(self.dim)
+        layer = nn.TransformerEncoderLayer(self.dim, self.heads, int(self.dim * mlp_ratio), batch_first=True,
                                            norm_first=True, activation='gelu', dropout=0.)
-        self.transformer = nn.TransformerEncoder(layer, depth, norm=nn.LayerNorm(dim))
-        self.empty_alignment = nn.Parameter(torch.zeros(1, 1, dim))
-        self.alignment_embedding = nn.Sequential(nn.Linear(8, dim), nn.GELU(), nn.Linear(dim, dim))
-        self.normalized_head = nn.Linear(dim, 8)
+        self.transformer = nn.TransformerEncoder(layer, depth, norm=nn.LayerNorm(self.dim))
+        self.empty_alignment = nn.Parameter(torch.zeros(1, 1, self.dim))
+        self.alignment_embedding = nn.Sequential(nn.Linear(8, self.dim), nn.GELU(), nn.Linear(self.dim, self.dim))
+        self.normalized_head = nn.Linear(self.dim, 8)
         nn.init.normal_(self.normalized_head.weight, std=1e-4)
         nn.init.zeros_(self.normalized_head.bias)
         self.register_buffer('initial', torch.tensor((0., 0., 1., 1., 0., math.log(256.), 0., 0.)))

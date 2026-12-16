@@ -1,4 +1,4 @@
-"""Jointly fine-tune LoGeR's temporal modules and the satellite branch."""
+"""Train the recurrent satellite branch over a frozen or joint LoGeR base."""
 import argparse
 from contextlib import nullcontext
 from datetime import timedelta
@@ -48,10 +48,11 @@ def load_model(config, device, joint_checkpoint=None):
     options.update(satellite_enabled=True, cross_indices=config['cross_indices'],
                    offload_chunk_state=config.get('offload_chunk_state', False),
                    uav_encoder_batch_size=config.get('uav_encoder_batch_size', 8),
-                   satellite_dim=config['satellite_dim'],
-                   satellite_heads=config['satellite_heads'], sah_refine_steps=config.get('sah_refine_steps', 4),
+                   sah_refine_steps=config.get('sah_refine_steps', 4),
+                   satellite_lora_rank=config.get('satellite_lora_rank', 32),
+                   satellite_lora_alpha=config.get('satellite_lora_alpha', 32.),
                    decoder_gradient_checkpointing=config.get('decoder_gradient_checkpointing', False),
-                   sah_heads=config.get('sah_heads', 8), sah_transformer_depth=config.get('sah_transformer_depth', 2),
+                   sah_transformer_depth=config.get('sah_transformer_depth', 2),
                    sah_mlp_ratio=config.get('sah_mlp_ratio', 4.),
                    ttt_gradient_checkpointing=config.get('ttt_gradient_checkpointing'),
                    satellite_gradient_checkpointing=config.get('satellite_gradient_checkpointing', True),
@@ -277,7 +278,6 @@ def train_record(step, losses, optimizer, grad_norm, sequences_per_second, model
         sequences_per_second=sequences_per_second,
         chunk_size=config['window_size'],
         overlap_size=config['overlap_size'],
-        satellite_gate=mean_or_zero([float(block.gate.detach().tanh()) for block in model.satellite_cross]),
         satellite_update_ratio=mean_or_zero([float(value) for value in model._satellite_cross_ratios]),
     )
 

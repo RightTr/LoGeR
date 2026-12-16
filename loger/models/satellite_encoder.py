@@ -126,13 +126,16 @@ def satellite_position_encoding(size_hw, grid_hw, frequencies):
 
 class SatelliteTokenEmbedding(nn.Module):
     """One View token plus one spatial token for every native DINO /14 patch."""
-    def __init__(self, in_dim=1024, dim=1024):
+    dim = 1024
+
+    def __init__(self):
         super().__init__()
-        self.position_projection = nn.Linear(32, in_dim)
+        self.position_projection = nn.Linear(32, self.dim)
         nn.init.normal_(self.position_projection.weight, std=.001)
         nn.init.zeros_(self.position_projection.bias)
-        self.projection = nn.Linear(in_dim, dim)
-        self.view_token = nn.Parameter(torch.zeros(dim))
+        # DINOv2-L patch channels enter the satellite stream unchanged.
+        self.projection = nn.Identity()
+        self.view_token = nn.Parameter(torch.zeros(self.dim))
         self.register_buffer('frequencies', 2. ** torch.arange(8), persistent=False)
 
     def forward(self, features, dop_size_hw, shuffle_spatial_tokens=False):

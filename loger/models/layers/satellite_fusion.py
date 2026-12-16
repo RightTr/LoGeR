@@ -7,8 +7,9 @@ from torch import nn
 class SatelliteStateFusion(nn.Module):
     """A_t = W_X S_0 + W_Z S_(t-1) + b, initialized to return S_0 exactly."""
 
-    def __init__(self, dim=512):
+    def __init__(self):
         super().__init__()
+        dim = 1024
         self.proj = nn.Linear(2 * dim, dim)
         with torch.no_grad():
             self.proj.weight.zero_()

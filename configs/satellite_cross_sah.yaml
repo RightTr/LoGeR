@@ -8,11 +8,11 @@ device: cuda:0
 seed: 42
 cross_indices: [3, 7, 11, 15, 19, 23, 27, 31, 35]
 # One spatial token per native DINOv2 /14 patch; token count follows crop size.
-satellite_dim: 512
 uav_encoder_batch_size: 8
 alignment_point_stride: 4
 scale_estimation_stride: 4
-satellite_heads: 8
+satellite_lora_rank: 32
+satellite_lora_alpha: 32
 image_size: [252, 448]
 # Joint recurrent LoGeR + satellite alignment. DINO and geometry decoder/head stay frozen.
 sequence_length: 48
@@ -58,7 +58,6 @@ detach_sah_camera_tokens: false
 lambda_alignment: 0.5
 sah_refine_steps: 4
 sah_refine_decay: 0.6
-sah_heads: 8
 sah_transformer_depth: 2
 sah_mlp_ratio: 4
 monitor_geometry: true

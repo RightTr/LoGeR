@@ -45,10 +45,9 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             cross_indices=(3, 7, 11, 15, 19, 23, 27, 31, 35),
             uav_encoder_batch_size: int = 8,
             offload_chunk_state: bool = False,
-            satellite_dim: int = 512,
-            satellite_heads: int = 8,
+            satellite_lora_rank: int = 32,
+            satellite_lora_alpha: float = 32.,
             sah_refine_steps: int = 4,
-            sah_heads: int = 8,
             sah_transformer_depth: int = 2,
             sah_mlp_ratio: float = 4.,
             satellite_gradient_checkpointing: bool = True,
@@ -150,12 +149,18 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
         if self.satellite_enabled:
             if any(i < 0 or i >= dec_depth for i in self.cross_indices):
                 raise ValueError(f"cross_indices must be decoder block indices in [0, {dec_depth - 1}]")
-            self.satellite_embedding = SatelliteTokenEmbedding(dim=satellite_dim)
+            if dec_embed_dim != 1024:
+                raise ValueError(
+                    "Satellite LoRA is fixed to DINOv2-L/LoGeR-large 1024D; "
+                    f"got decoder dim {dec_embed_dim}")
+            if any(i == 0 or i % 2 == 0 for i in self.cross_indices):
+                raise ValueError("Satellite cross_indices must select Global decoder blocks (odd, non-zero indices)")
+            self.satellite_embedding = SatelliteTokenEmbedding()
             self.satellite_cross = nn.ModuleList([
-                SatelliteCrossBlock(satellite_dim, dec_embed_dim, satellite_heads) for _ in self.cross_indices])
-            self.satellite_fusion = SatelliteStateFusion(satellite_dim)
-            self.satellite_sah = SatelliteSAH(dim=satellite_dim, heads=sah_heads,
-                                              depth=sah_transformer_depth, mlp_ratio=sah_mlp_ratio,
+                SatelliteCrossBlock(satellite_lora_rank, satellite_lora_alpha)
+                for _ in self.cross_indices])
+            self.satellite_fusion = SatelliteStateFusion()
+            self.satellite_sah = SatelliteSAH(depth=sah_transformer_depth, mlp_ratio=sah_mlp_ratio,
                                               refinements=sah_refine_steps)
         self.decoder_gradient_checkpointing = bool(decoder_gradient_checkpointing)
         self.ttt_gradient_checkpointing = (
@@ -522,13 +527,20 @@ class Pi3(nn.Module, PyTorchModelHubMixin):
             if satellite_state is not None and i in self.cross_indices:
                 stage = self.cross_indices.index(i)
                 cross = self.satellite_cross[stage]
+                # `i - 1` is the preceding frozen frame-attention block; `i`
+                # is its frozen global-attention companion.  They are passed
+                # by reference for the satellite-only LoRA readout and are
+                # never replaced or used to update the UAV stream.
+                frame_block, global_block = self.decoder[i - 1], self.decoder[i]
                 uav_readout = hidden.reshape(B, N * hw, -1)
                 if self.detach_cross_uav_features:
                     uav_readout = uav_readout.detach()
                 if self.training and self.satellite_gradient_checkpointing:
-                    satellite_state, cross_ratio = torch.utils.checkpoint.checkpoint(cross, satellite_state, uav_readout, use_reentrant=False)
+                    satellite_state, cross_ratio = torch.utils.checkpoint.checkpoint(
+                        lambda satellite, uav: cross(satellite, uav, frame_block, global_block),
+                        satellite_state, uav_readout, use_reentrant=False)
                 else:
-                    satellite_state, cross_ratio = cross(satellite_state, uav_readout)
+                    satellite_state, cross_ratio = cross(satellite_state, uav_readout, frame_block, global_block)
                 if cross_ratios is not None:
                     cross_ratios.append(cross_ratio)
                 if stage >= len(self.satellite_cross) - 2:

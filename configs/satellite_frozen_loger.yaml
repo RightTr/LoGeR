@@ -12,8 +12,10 @@ seed: 42
 # below are the only optimizer parameters.
 freeze_loger: true
 cross_indices: [3, 7, 11, 15, 19, 23, 27, 31, 35]
-satellite_dim: 512
-satellite_heads: 8
+# The base decoder QKV weights remain frozen. Each of the nine satellite
+# adapters has its own zero-initialised rank-32 LoRA increment.
+satellite_lora_rank: 32
+satellite_lora_alpha: 32
 uav_encoder_batch_size: 8
 offload_chunk_state: true
 detach_cross_uav_features: true
@@ -29,17 +31,15 @@ satellite_augmentation:
   resize_range: [0.5, 1.0]
 validation_satellite_mode: footprint
 
-# Train recurrent satellite state directly; LoGeR itself remains frozen.
+# Train recurrent satellite state from step 1; a 48-frame sequence produces
+# multiple 8-frame chunks.  Every chunk is supervised against its full
+# de-duplicated trajectory prefix, not only its local window.
 image_size: [252, 448]
 sequence_length: 48
 min_sequence_length: 48
 source_sequence_length: 96
-window_size: 12
-overlap_size: 3
-curriculum:
-  enabled: true
-  window_size: [12, 4]
-  overlap_size: [3, 1]
+window_size: 8
+overlap_size: 2
 temporal_sampling:
   stride_range: [1, 1]
   validation_stride: 1
@@ -61,7 +61,6 @@ alignment_point_stride: 4
 scale_estimation_stride: 4
 sah_refine_steps: 4
 sah_refine_decay: 0.6
-sah_heads: 8
 sah_transformer_depth: 2
 sah_mlp_ratio: 4
 
